@@ -1011,6 +1011,9 @@ Row rows[] = {
      "Frame generation multiplier the game runs at the limit over it (120 at 3x: the game at 40). Unlimited holds nothing back. "
      "Above 60 it needs Game speed on Real time (the game's time follows the clock, so it does not run faster), and your display "
      "must run that fast to show every frame.", nullptr, false, true},
+    {TAB_GRAPHICS, "Evil HD", &opts.evil_hd, 0, 1, 1, tx_onoff,   // (fork, after Triforce ecb4d5cc9: evil_hd_now, HL_OPT_EVIL_HD, host/evil_hd.c)
+     "For a powerful PC: 16x texture filtering, and the grass, plants and far trees drawn up to 4 times as far (bushes to 75 m and "
+     "overhead leaves to 70 m, past which they flicker). Takes full effect from the next start. Adapted from Triforce's Evil HD.", nullptr},
     {TAB_GRAPHICS, "Shadow resolution", &opts.shadow_res, 0, 2, 1, tx_shadow_res,   // (longshot 9f8958a5c, ported: HL_OPT_SHADOW_RES, host/oot_shadow.c)
      "The sun's shadow map: Game is the game's own 1600. High and Ultra use the game's larger sizes, so thin shadows near Link (chains, ivy, fences) "
      "are smoother, for a little more GPU time.", nullptr},
@@ -2552,6 +2555,14 @@ void startup_screen(const StartupView* view) {
 static int env_int(const char* name) {   // (-1: unset or empty)
     const char* e = getenv(name);
     return e && *e ? atoi(e) : -1;
+}
+// (fork, 2026-11-25; after Triforce ecb4d5cc9's vk_menu.cpp evil_hd_now, GPL-3.0-or-later, credit Triforce) The Graphics tab's
+// Evil HD row (opts.evil_hd, saved as evil_hd; Off by default), HOS_EVIL_HD=0 or 1 over it (host/evil_hd.h evil_hd_on's rule).
+// In this fork it reaches: 16x filtering (vk_draw.cpp aniso_override) and the foliage drawn 4x as far (host/evil_hd.c, HL_OPT_EVIL_HD)
+int evil_hd_now() {
+    static const char* const asked = getenv("HOS_EVIL_HD");
+    if (asked && (asked[0] == '0' || asked[0] == '1') && !asked[1]) return asked[0] == '1';
+    return opts.evil_hd != 0;
 }
 bool fog_runs() {
     static const bool on = [] {

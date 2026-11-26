@@ -61,6 +61,9 @@
 /* (fork) The host asks for the Restart row's restart (option_set: host/hos_main.c's quick load): options and pipeline cache
    saved, the window closed for a restart (gpu/vk/vk_menu.cpp menu_option_set) */
 #define HL_OPT_RESTART 124
+/* (fork, after Triforce ecb4d5cc9's HOS_OPT_EVIL_HD) The Graphics tab's Evil HD row, HOS_EVIL_HD over it (gpu/vk/vk_menu.cpp
+   evil_hd_now): host/evil_hd.c asks it on each present for the foliage's distances */
+#define HL_OPT_EVIL_HD 125
 /* The Controls tab's Sprint with L3 row (host/nn_hid.c asks at each read of the controllers, host/oot_sprint.c acts;
    gpu/vk/vk_replay.cpp answers 0 or 1). 97 is Longshot's id for its Sprint row (HOS_OPT_SPRINT in its vk_api.h); free here. */
 #define HL_OPT_SPRINT 97

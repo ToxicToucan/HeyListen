@@ -10674,6 +10674,7 @@ void fill_replay_table(MkwVkRenderer& t) {
         if (id == HOS_OPT_HDR_WHITE) return std::clamp(opts.hdr_white, 80, 500);
         if (id == HOS_OPT_DISCORD) return opts.discord != 0;
         if (id == HL_OPT_SKIP_TITLE) return opts.skip_title != 0;
+        if (id == HL_OPT_EVIL_HD) return evil_hd_now();   // (fork, after Triforce: host/evil_hd.c)
         if (id == HL_OPT_SHADOW_RES) return std::clamp(opts.shadow_res, 0, 2);   // (longshot 9f8958a5c, ported: host/oot_shadow.c)
         if (id == HL_OPT_FIRST_PERSON) return opts.first_person != 0;   // (fork: host/hos_main.c, host/nn_hid.c)
         if (id == HL_OPT_FOV) return std::clamp(opts.fov, 50, 150);   // (fork: host/oot_fov.c)

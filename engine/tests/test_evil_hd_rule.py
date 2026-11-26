@@ -55,12 +55,20 @@ def main():
         subprocess.run([a.cxx, "-std=c++17", "-I", str(ROOT / "host"), str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
     c = (ROOT / "host" / "evil_hd.c").read_text(encoding="utf-8")
-    assert 'getenv("HOS_EVIL_HD")' in c and "evil_hd_factor(0," in c, "the switch alone decides (no row in the fork)"
-    assert "if (f == 1.0f) return;" in c, "off writes nothing"
+    assert "evil_hd_factor(rx_option(HL_OPT_EVIL_HD, 0)" in c, "the row's answer decides"
+    assert "static float applied = 1.0f;" in c and "if (f == applied || refused) return;" in c, "off writes nothing"
     assert c.index("evil_hd_foliage_known(have)") < c.index("memcpy(GP(EVIL_HD_FOLIAGE_DEFAULTS)"), "the bytes are checked before the write"
     vi = (ROOT / "host" / "nn_vi.c").read_text(encoding="utf-8")
     assert "hos_evil_hd_tick();" in vi, "nn_vi.c calls it on each present"
-    print("PASS: host/evil_hd.c: switch only, off writes nothing, checked before the write; nn_vi.c calls it")
+    vk = ROOT / "gpu" / "vk"
+    menu = (vk / "vk_menu.cpp").read_text(encoding="utf-8")
+    assert '{TAB_GRAPHICS, "Evil HD", &opts.evil_hd, 0, 1, 1, tx_onoff,' in menu, "the Graphics row (saved as evil_hd)"
+    assert 'getenv("HOS_EVIL_HD")' in menu and "return opts.evil_hd != 0;" in menu, "HOS_EVIL_HD over the row"
+    assert "int evil_hd = 0;" in (vk / "vk_menu.h").read_text(encoding="utf-8"), "off by default"
+    assert "if (id == HL_OPT_EVIL_HD) return evil_hd_now();" in (vk / "vk_replay.cpp").read_text(encoding="utf-8")
+    assert "#define HL_OPT_EVIL_HD 125" in (vk / "vk_opt_ids.h").read_text(encoding="utf-8")
+    assert "return asked ? n : evil_hd_now() ? 16u : n;" in (vk / "vk_draw.cpp").read_text(encoding="utf-8"), "16x with the row"
+    print("PASS: the Evil HD row (off by default, HOS_EVIL_HD over it): 16x filtering and the foliage, checked before the write")
 
 
 if __name__ == "__main__":

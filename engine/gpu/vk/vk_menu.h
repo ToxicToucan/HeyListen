@@ -44,6 +44,7 @@ struct Options {
     int fps_limit = 0;    // the rate presented, the game's frames and the made ones (Real time only): 0 60, 1 90, 2 120, 3 144, 4 165, 5 240, 6 Unlimited
                           // (framegen_rows.h; host/nn_vi.c; HOS_FPS_LIMIT)
     int shadow_res = 0;   // (longshot 9f8958a5c, ported) Shadow resolution, the sun's cascades: 0 the game's 1600, 1 2200, 2 3072 (host/oot_shadow.c; HL_OPT_SHADOW_RES)
+    int evil_hd = 0;      // (fork, after Triforce ecb4d5cc9) Evil HD: 0 off, 1 on (vk_menu.cpp evil_hd_now; HL_OPT_EVIL_HD, host/evil_hd.c)
     int fps_base = 0;     // the Base frame rate limit: the game's OWN rate before frame generation (framegen_rows.h kBaseFps): 0 Off (the Frame rate limit
                           // alone), 1 30, 2 40, 3 45, 4 48, 5 50, 6 60, 7 72, 8 75, 9 90, 10 120. On: the game runs at it, the frames shown are it times the
                           // multiplier, and the Frame rate limit holds nothing back (menu_fps_limit). Saved as base_frame_rate_limit (host/nn_vi.c; HL_OPT_BASE_LIMIT)
@@ -138,7 +139,8 @@ bool hdr_forced();
 /// (after Longshot 79a34381) PsychoV35's grading as the menu has it now, in ir_opt/psychov35.h's bank order (kSetting*, kSettingCount floats)
 void psychov35_bank(float* out);
 bool resolution_auto();       // (the game's dynamic resolution: Resolution Auto)
-bool fog_runs();              // (the Volumetric fog row, RX_VK_FOG over it: lowend_rule.h; fixed at the first ask)
+int evil_hd_now();            // (fork, after Triforce: the Evil HD row, HOS_EVIL_HD over it)
+bool fog_runs();             // (the Volumetric fog row, RX_VK_FOG over it: lowend_rule.h; fixed at the first ask)
 void menu_first_run_lowend(uint32_t vendor_id, bool integrated, bool mesh_shader);
 bool lowend_mirror_not_wait();   // (lowend_rule.h mirror_not_wait for this device: set by menu_first_run_lowend)   // (the Minimum preset and the fog off on a low-end GPU: lowend_rule.h)
 int resolution_scale();       // (the fixed path's scale in 1/10000: the Resolution row's, as a twelfth of the output)

@@ -2622,9 +2622,12 @@ VkSamplerAddressMode wrap(uint8_t w) {
 // (hookshot) RX_VK_ANISO=<n> (default 0: the game's own): the samplers that filter linearly between texels and between mip levels
 // get at least n-times anisotropic filtering (the game's value if it asks for more; the device's limit if n is above it): surfaces seen
 // at a slant keep their detail, for some GPU time. Part of every sampler's key below, so no cached sampler is one made for another n
+// (fork, after Triforce ecb4d5cc9's evil_hd::aniso, GPL-3.0-or-later) The Evil HD row (vk_menu.h evil_hd_now): 16x; RX_VK_ANISO
+// still goes over it for an A/B. Part of every sampler's key, so a change reaches the samplers the game registers after it
 uint32_t aniso_override() {
-    static const uint32_t n = getenv("RX_VK_ANISO") ? (uint32_t)std::clamp(atoi(getenv("RX_VK_ANISO")), 0, 16) : 0u;
-    return n;
+    static const char* const asked = getenv("RX_VK_ANISO");
+    static const uint32_t n = asked ? (uint32_t)std::clamp(atoi(asked), 0, 16) : 0u;
+    return asked ? n : evil_hd_now() ? 16u : n;
 }
 // (HeyListen fork; adapted from Longshot's upscale_lod_bias, GPL-3.0-or-later) The upscaler's texture LOD bias, added to the samplers
 // the game biases below 0 (its world materials): upscaler_rows.h upscale_lod_bias_for. RX_VK_UPSCALE_LOD_BIAS=0: off (the game's
