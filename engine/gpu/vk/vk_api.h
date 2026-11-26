@@ -171,6 +171,11 @@ typedef struct MkwVkHost {
     /* (version 18) the thread ids (the OS's) of the guest's own threads, at most max: their names are the game's, so the profile
        tells their role (the game) from this. Returns how many */
     int (*profile_threads)(uint32_t *tids, int max);
+    /* (fork, after upstream c66fa9ee3's version 23; this fork has not taken versions 20 to 22) 0 when the guest address `guest`
+       starts a heap block of 4 KB or more the game has freed, and no such block was allocated there since (host/hl_stale_heads.h,
+       the heaps' entry gates; RX_VK_STALE_HEAD_GUARD=0: always 1): a bare storage-table entry the program writes through that
+       points there is stale (gpu/vk/vk_draw.cpp leaves it unbound) */
+    int (*bare_head_live)(uint64_t guest);
 } MkwVkHost;
 enum {
     MKWVK_TRACE_WRITEBACK = 1,     /* a mirror's GPU writes copied into guest memory (in a submission) */
