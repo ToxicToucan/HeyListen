@@ -6324,7 +6324,7 @@
    "files": [
     {
      "path": "host/pad_sdl.c",
-     "line": 141
+     "line": 143
     }
    ],
    "default": "unset",
@@ -6381,7 +6381,7 @@
     },
     {
      "path": "host/pad_sdl.c",
-     "line": 99
+     "line": 101
     },
     {
      "path": "host/posix/display_sdl.c",
@@ -7348,7 +7348,7 @@
    "files": [
     {
      "path": "host/pad_sdl.c",
-     "line": 184
+     "line": 186
     }
    ],
    "default": "off (unset)",
@@ -7746,7 +7746,7 @@
    "files": [
     {
      "path": "host/pad_sdl.c",
-     "line": 475
+     "line": 490
     }
    ],
    "default": "off (unset)",
