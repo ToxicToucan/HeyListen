@@ -35,6 +35,7 @@ ARGS = {
     "tests/test_dummy_views.py": ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"],
     "tests/test_sparse_bind_failure.py": ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"],
     "tests/test_dead_targets_sweep.py": ["--cxx", "{cxx}"],
+    "tests/test_evil_smaa.py": ["--cxx", "{cxx}"],   # (fork 2026-11-26, after Triforce ecb4d5cc9: Evil HD's SMAA Ultra)
     "tests/test_hidden_mesh_depth.py": ["--cxx", "{cxx}"],   # (longshot 29c0f5ea6, ported)
     "tests/test_handle_table_count.py": ["--cxx", "{cxx}"],   # (longshot b9bd74a25, ported 2026-11-23)
     "tests/test_obj_cache_size.py": ["--cc", "clang"],   # (longshot 2210931cf, ported 2026-11-23)

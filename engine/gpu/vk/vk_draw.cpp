@@ -69,6 +69,8 @@
 #include "compile_gate.h"     // (Longshot c392df3a: how many of the driver's compiles run at once)
 #include "movie_upscale_policy.h"
 #include "skip_code.h"
+#include "aa_rows.h"   // (fork, after Triforce ecb4d5cc9: Evil HD's SMAA Ultra in place of the game's SMAA, aa_stand_in)
+#include "vk_aa.h"
 
 #include "shaders/clear_f_frag_spv.h"
 #include "shaders/clear_i_frag_spv.h"
@@ -9973,6 +9975,77 @@ bool taau_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
     const char* keys = getenv("RX_VK_TAAU_KEYS") ? getenv("RX_VK_TAAU_KEYS") : "fd029a317a9a4b94";
     return typed_upscale(cmd, input_view, output_view, out, level, p.key, keys, true);
 }
+/// (fork, 2026-11-26) Adapted from Triforce ecb4d5cc9 (v0.8.3), gpu/vk/vk_draw.cpp aa_stand_in, GPL-3.0-or-later,
+/// git.triforceproject.com/triforce/source; credit to the Triforce developers. As is. In this fork it acts only while Evil HD is on
+/// (SMAA Ultra) or RX_VK_AA is set, and not under DLSS, DLAA or FSR (vk_aa.cpp aa_mode).
+/// (Triforce) In place of the game's SMAA composition (its third pass, aa_rows.h kComposeKey): with Off, FXAA or SMAA Ultra in
+/// effect, the pass's two ends are looked for among what its program has bound (aa_rows.h compose_ends: the tone mapped picture
+/// it samples, the target it stores integer words into), and vk_aa.cpp's pass is recorded from the one into the other in the
+/// dispatch's place. true: it was (the dispatch is left out). Anything not as expected leaves the game's own pass to run, the
+/// reason in the log. The game's own SMAA in effect: false at once, the frame as before
+bool aa_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
+    if (aa_rows::role(p.key) != aa_rows::COMPOSE || !aa_asked()) return false;
+    const int mode = aa_mode();
+    if (mode == aa_rows::GAME || p.stages.empty()) return false;
+    const Stage& st = p.stages[0];
+    constexpr int kMost = 16;   // (the game's pass has a handful of each)
+    aa_rows::Bound textures[kMost], images[kMost];
+    VkImageView texture_views[kMost]{};
+    uint32_t image_handles[kMost]{};
+    int ntex = 0, nimg = 0;
+    const auto bound = [](const Texture* t, VkImageView view, VkImageViewType vt, uint32_t level) {
+        aa_rows::Bound b;
+        if (!t || !view) return b;
+        b.image = (uint64_t)(uintptr_t)t;
+        b.format = t->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ? aa_rows::R11
+                   : t->format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ? aa_rows::E5 : aa_rows::OTHER;
+        b.width = t->width, b.height = t->height;
+        b.flat = vt == VK_IMAGE_VIEW_TYPE_2D && t->type == VK_IMAGE_TYPE_2D && t->layers == 1 && t->depth == 1 &&
+                 t->samples == VK_SAMPLE_COUNT_1_BIT && t->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !t->skip && !t->bc &&
+                 !t->astc && !t->sparse && level == 0;
+        return b;
+    };
+    // (the views are the ones build_descriptors made a moment ago for the game's own pass: looked up, not made)
+    for (const auto& d : st.info.texture_descriptors)
+        for (uint32_t k = 0; k < d.count; k++) {
+            if (ntex == kMost) return aa_composed(false, "it has more textures bound than its program is known with"), false;
+            const uint32_t handle = handle_of(s, st, d, k);
+            const VkImageViewType vt = view_type(d.type);
+            Texture* t = nullptr;
+            uint32_t level = 0;
+            const VkImageView view = handle ? texture_view_of(handle, vt, ViewUse::Sample, VK_FORMAT_UNDEFINED, &t, &level)
+                                            : VK_NULL_HANDLE;
+            texture_views[ntex] = view;
+            textures[ntex] = bound(t, view, vt, level);
+            textures[ntex++].integer = d.is_integer;   // (the variant that runs is the one for the views bound: vk_shader.cpp's answers)
+        }
+    for (const auto& d : st.info.image_descriptors)
+        for (uint32_t k = 0; k < d.count; k++) {
+            if (nimg == kMost) return aa_composed(false, "it has more images bound than its program is known with"), false;
+            const uint32_t handle = handle_of(s, st, d, k);
+            const VkImageViewType vt = view_type(d.type);
+            Texture* t = nullptr;
+            uint32_t level = 0;
+            const VkImageView view = handle ? texture_view_of(handle, vt, ViewUse::Storage, image_format(d.format), &t, &level)
+                                            : VK_NULL_HANDLE;
+            image_handles[nimg] = handle;
+            images[nimg] = bound(t, view, vt, level);
+            images[nimg].written = d.is_written;
+            images[nimg++].integer = d.is_integer || image_format(d.format) == VK_FORMAT_R32_UINT;
+        }
+    const aa_rows::Ends ends = aa_rows::compose_ends(textures, ntex, images, nimg);
+    if (ends.why) return aa_composed(false, ends.why), false;
+    // (the target as raw words, whatever the format the game's own view of it has: an R32_UINT view of its first level)
+    Texture* out = nullptr;
+    uint32_t level = 0;
+    const VkImageView dst = texture_view_of(image_handles[ends.dst], VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, VK_FORMAT_R32_UINT, &out, &level);
+    if (!dst || !out || level != 0 || (uint64_t)(uintptr_t)out != images[ends.dst].image)
+        return aa_composed(false, "its target has no R32_UINT storage view"), false;
+    const bool done = aa_record(cmd, mode, texture_views[ends.src], dst, out->width, out->height);
+    aa_composed(done, done ? nullptr : "the pass in its place could not be made");
+    if (done) descriptors_disturbed();   // (the program's own pushes are gone from the bind point)
+    return done;
+}
 
 // ---- (TICK-038) resources: the pipelines the game binds (RX_VK_RES_LOG=1), and compute programs' shader modules let go ----
 namespace {
@@ -11632,6 +11705,9 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     }
     if (slow_network) SKIP_HERE();   // (an earlier pass of the network: the stub is its last pass)
     if (!cp || !cp->ready.load(std::memory_order_acquire) || cp->failed) SKIP_HERE();
+    // (fork, after Triforce ecb4d5cc9: the game's SMAA edge and weight passes while its composition is replaced, vk_aa.h. With
+    // Evil HD off this asks one comparison of the key)
+    if (aa_leave_out(cp->key)) return;
     hdr_find_dispatch(s, cp->key);   // (RX_VK_HDR_FIND)
     {   // (hookshot, RX_VK_SKIP_PROG=<key prefix,...>: those programs' dispatches left out, for diagnosis)
         static const char* skip = getenv("RX_VK_SKIP_PROG");
@@ -11830,7 +11906,8 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     // (hookshot, RX_VK_GAME_ORDER: a direct dispatch right after another, nothing recorded between, gets none: game_order)
     const bool after_dispatch = !indirect && cmd == last_dispatch_cmd &&
                                 work_epoch.load(std::memory_order_relaxed) == last_dispatch_epoch && game_order() &&
-                                !par_active.load(std::memory_order_relaxed);
+                                !par_active.load(std::memory_order_relaxed) &&
+                                aa_rows::role(p.key) != aa_rows::COMPOSE;   // (fork, after Triforce: aa_stand_in's passes follow a barrier)
     if (work_since_barrier && !no_order && !after_dispatch) dispatch_barrier(cmd, "barrier (dispatch)");
     else if (after_dispatch && ++st_dispatch_unordered % 50000 == 1)
         logf("vk: %lld dispatches right after another ordered by the game's barriers so far, with none of their own (RX_VK_GAME_ORDER)",
@@ -11871,6 +11948,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     if (temporal_stand_in(cmd, s, p)) return framegen_hud_before(cmd, picture, picture_level), void(st_dispatches++);
     if (off_stand_in(cmd, s, p)) return framegen_hud_before(cmd, picture, picture_level), void(st_dispatches++);
     if (taau_stand_in(cmd, s, p)) return framegen_hud_before(cmd, picture, picture_level), void(st_dispatches++);
+    if (aa_stand_in(cmd, s, p)) return void(st_dispatches++);   // (fork, after Triforce: Evil HD's SMAA Ultra, vk_aa.h)
     const VkPipeline pipe = cpipe();
     if (!pipe) SKIP_HERE();
     dump_ssbos(cmd, p, "before");
