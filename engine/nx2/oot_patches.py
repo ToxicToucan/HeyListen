@@ -305,6 +305,10 @@ RES_GUARD = "   /* (nx2/oot_patches.py: an invalid resource handle takes the nul
 RES_SITES = ("if (((x8_ >> 31) & 1)) { goto L_80cb3940; }",            # (a negative id)
              "if (!((fn_ == fv_) && !fz_)) { goto L_80cb3940; }",     # (one past the table)
              "if (x19_ == 0) { goto L_80cb3940; }")                     # (an empty entry)
+# (fork, 2026-11-26) the same three branches as this fork's lift writes them: the registers in the context, not locals
+RES_SITES_CTX = ("if (((c->x[8] >> 31) & 1)) { goto L_80cb3940; }",
+                 "if (!((c->n == c->v) && !c->z)) { goto L_80cb3940; }",
+                 "if (c->x[19] == 0) { goto L_80cb3940; }")
 
 
 def patch_res_guard(s):
@@ -314,12 +318,15 @@ def patch_res_guard(s):
     if head is None:
         return s, 0
     body = s[head:end]
-    news = [old.replace("L_80cb3940", "L_80cb3a18") + RES_GUARD for old in RES_SITES]
-    if all(body.count(n) == 1 for n in news):
-        return s, 1
-    if any(body.count(old + "\n") != 1 for old in RES_SITES):
+    for sites in (RES_SITES, RES_SITES_CTX):   # (fork: upstream's lift, then this fork's)
+        news = [old.replace("L_80cb3940", "L_80cb3a18") + RES_GUARD for old in sites]
+        if all(body.count(n) == 1 for n in news):
+            return s, 1
+        if all(body.count(old + "\n") == 1 for old in sites):
+            break
+    else:
         return s, 0
-    for old, new in zip(RES_SITES, news):
+    for old, new in zip(sites, news):
         body = body.replace(old + "\n", new + "\n", 1)
     return s[:head] + body + s[end:], 1
 
