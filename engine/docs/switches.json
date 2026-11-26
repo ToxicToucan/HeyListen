@@ -2,7 +2,7 @@
  "schema": 1,
  "generated_by": "engine/scripts/list_switches.py",
  "scope": "C, C++ and headers under engine/ (engine/tests and vendored trees other than a64-kit excluded) and the Python the builder, the lifter and the scripts run: getenv, std::getenv, _wgetenv, the code's own env helpers and table-driven reads, and os.environ.",
- "count": 1550,
+ "count": 1551,
  "switches": [
   {
    "name": "A64_",
@@ -5687,7 +5687,7 @@
     },
     {
      "path": "host/nn_vi.c",
-     "line": 345
+     "line": 346
     }
    ],
    "default": "off (unset)",
@@ -5846,11 +5846,11 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 424
+     "line": 425
     },
     {
      "path": "host/nn_vi.c",
-     "line": 439
+     "line": 440
     }
    ],
    "default": "off (unset)",
@@ -5892,7 +5892,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 345
+     "line": 346
     }
    ],
    "default": "off (unset)",
@@ -5959,7 +5959,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 483
+     "line": 484
     }
    ],
    "default": "off (unset)",
@@ -5980,7 +5980,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 551
+     "line": 552
     }
    ],
    "default": "0",
@@ -6114,7 +6114,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 191
+     "line": 192
     }
    ],
    "default": "off (unset)",
@@ -7185,7 +7185,7 @@
    "files": [
     {
      "path": "host/mkw_glue.c",
-     "line": 1221
+     "line": 1271
     }
    ],
    "default": "off (unset)",
@@ -7248,18 +7248,47 @@
    "files": [
     {
      "path": "host/nn_audio_in.c",
-     "line": 329
+     "line": 332
+    },
+    {
+     "path": "host/nn_audio_in.c",
+     "line": 370
+    },
+    {
+     "path": "host/nn_audio_in.c",
+     "line": 371
     }
    ],
    "default": "off (unset)",
    "values": "on or off (0, false, off, no and empty are off); the description names `1`",
    "explanation": "**Microphone** is what the ocarina hears when the game's own microphone option is on (an instrument, or humming). Default follows Windows' default recording device; the list shows each microphone by name, and a change applies at once. A chosen microphone that is unplugged stays chosen (shown as not connected): Default stands in until it is back. On Linux (SDL2) two microphones with the same name cannot be told apart: the first is used. Windows must allow desktop apps to use the microphone (Settings, Privacy & security, Microphone). `HOS_MIC_LOG=1` logs what the game reads, a line a second.",
-   "comment": "HOS_MIC_LOG=1: a line a second while a stream runs (its frames and level).",
+   "comment": "With the Frame rate limit above 60 (host/nn_vi.c) frames are shorter and so is what each reads (450 frames at 106 fps): the microphone was heard (its level in HOS_MIC_LOG) and no note was. So above 60 fps the game is told only whole 60ths of a second: a frame with less than one gets nothing, the next one the whole 60th (or more), each one unbroken sound. Giving each frame the newest 60th instead (the end of what the frame before was given again, then the new) was tried and recognised notes worse. Tested humming songs with a 144 limit (88 to 144 fps), frame generation 2x on. At 60 nothing changes. HOS_MIC_PACE=0: as before above 60 too.",
    "documented_in": "readme.md",
    "source": "readme.md",
    "documented": true,
    "set_via": "In `hookshot_env.txt`, or in the environment.",
    "use": "The microphone is not picked up: `=1` logs what the game reads, once a second."
+  },
+  {
+   "name": "HOS_MIC_PACE",
+   "area": "audio",
+   "group": "Mixing and effects",
+   "audience": "diagnostic",
+   "files": [
+    {
+     "path": "host/nn_audio_in.c",
+     "line": 361
+    }
+   ],
+   "default": "on (unless set to 0, false, off or no)",
+   "values": "on or off (0, false, off, no and empty are off); the description names `0`, `2`",
+   "explanation": "At 60 nothing changes. HOS_MIC_PACE=0: as before above 60 too. HOS_MIC_LOG=2: also each of the game's calls for the first 400 after a start (when, what it asked, what it got).",
+   "comment": "At 60 nothing changes. HOS_MIC_PACE=0: as before above 60 too. HOS_MIC_LOG=2: also each of the game's calls for the first 400 after a start (when, what it asked, what it got).",
+   "documented_in": null,
+   "source": "comment at host/nn_audio_in.c",
+   "documented": true,
+   "set_via": "In `hookshot_env.txt`, or in the environment.",
+   "use": null
   },
   {
    "name": "HOS_MKW_INTERVAL",
@@ -7269,7 +7298,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 575
+     "line": 576
     }
    ],
    "default": "1",
@@ -7650,7 +7679,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 217
+     "line": 218
     }
    ],
    "default": "off (unset)",
@@ -8808,7 +8837,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 496
+     "line": 497
     }
    ],
    "default": "unset",
@@ -8850,11 +8879,11 @@
    "files": [
     {
      "path": "host/mkw_glue.c",
-     "line": 798
+     "line": 848
     },
     {
      "path": "host/mkw_glue.c",
-     "line": 1152
+     "line": 1202
     },
     {
      "path": "host/posix/prof.c",
@@ -8967,7 +8996,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 400
+     "line": 401
     }
    ],
    "default": "5",
@@ -9076,7 +9105,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 328
+     "line": 329
     }
    ],
    "default": "off (unset)",
@@ -9097,11 +9126,11 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 312
+     "line": 313
     },
     {
      "path": "host/nn_vi.c",
-     "line": 321
+     "line": 322
     }
    ],
    "default": "unset",
@@ -9164,7 +9193,7 @@
    "files": [
     {
      "path": "host/mkw_glue.c",
-     "line": 1154
+     "line": 1204
     },
     {
      "path": "host/posix/prof.c",
@@ -9189,7 +9218,7 @@
    "files": [
     {
      "path": "host/mkw_glue.c",
-     "line": 1156
+     "line": 1206
     },
     {
      "path": "host/posix/prof.c",
@@ -9214,7 +9243,7 @@
    "files": [
     {
      "path": "host/mkw_glue.c",
-     "line": 828
+     "line": 878
     },
     {
      "path": "host/posix/prof.c",
@@ -9239,7 +9268,7 @@
    "files": [
     {
      "path": "host/mkw_glue.c",
-     "line": 1141
+     "line": 1191
     }
    ],
    "default": "off (unset)",
@@ -9260,7 +9289,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 238
+     "line": 239
     }
    ],
    "default": "unset",
@@ -9486,11 +9515,11 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 463
+     "line": 464
     },
     {
      "path": "host/nn_vi.c",
-     "line": 525
+     "line": 526
     }
    ],
    "default": "off (unset)",
@@ -9557,7 +9586,7 @@
    "files": [
     {
      "path": "host/mkw_glue.c",
-     "line": 723
+     "line": 773
     }
    ],
    "default": "unset",
@@ -9578,7 +9607,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 420
+     "line": 421
     }
    ],
    "default": "off (unset)",
@@ -9725,7 +9754,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 305
+     "line": 306
     }
    ],
    "default": "unset",
@@ -9792,7 +9821,7 @@
    "files": [
     {
      "path": "host/mkw_glue.c",
-     "line": 1150
+     "line": 1200
     },
     {
      "path": "host/posix/prof.c",
@@ -10195,7 +10224,7 @@
    "files": [
     {
      "path": "host/nn_vi.c",
-     "line": 218
+     "line": 219
     }
    ],
    "default": "off (unset)",
@@ -10342,7 +10371,7 @@
    "files": [
     {
      "path": "host/mkw_glue.c",
-     "line": 1158
+     "line": 1208
     },
     {
      "path": "host/posix/prof.c",
