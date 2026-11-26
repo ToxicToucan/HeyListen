@@ -2916,8 +2916,12 @@ bool texture_dirty(Texture& tex, uint32_t gen, Ranges& out) {
 gone_ring::Ring<Texture> destroy_gens(1);
 void destroy_gen_bump(const Texture* tex) { destroy_gens.bump(tex); }
 
+}  // namespace
+void texpack_gone(Texture& tex);   // (below, Evil HD's texture pack: fork, after Triforce)
+namespace {
 void destroy_later(Texture& tex) {
     destroy_gen_bump(&tex);
+    texpack_gone(tex);   // (fork, after Triforce ecb4d5cc9: Evil HD's texture pack, its image and views go with it)
     if (tex.defer_frame) defer_note_done(tex, false);   // (held back by the upload budget, and gone before it came in)
     Dead d{tex.last_value, tex.image, tex.allocation, {}, {}};
     if (tex.pool_key && tex.allocation && tex.sparse_chunks.empty() && pool_cap()) {   // (a render target's: to the pool, its views too)
@@ -4457,6 +4461,415 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
     return tex;
 }
 
+// ---- (fork, 2026-11-25) Evil HD's texture pack, adapted from Triforce ecb4d5cc9 (v0.8.3) gpu/vk/vk_texture.cpp texpack,
+// GPL-3.0-or-later, git.triforceproject.com/triforce/source; credit to the Triforce developers. tex_pack.h has the key.
+// While Evil HD is on (vk_menu.cpp evil_hd_now), a colour texture the pack has a file for is sampled from an image of its own,
+// twice each way, made from that file: the game's image and memory are as they were. The file is read and decoded off the replay
+// (a thread of its own, Windows' WIC); once it is there the texture's cached views go stale (destroy_gen_bump: this fork's
+// views_gone + destroy_gen) and its next sampled view (texture_view) makes the image: RGBA8, its levels made by blits from the
+// file's, in that recording's uploads. A texture the GPU writes, or one of another shape, is never taken. The pack's images
+// together stay under kPackBudget of video memory; past it none is made. RX_VK_TEX_PACK=0: no pack; RX_VK_TEX_PACK_LOG=1: each
+// key looked up, found or not. The folder: triforce_texpack in the game folder (Triforce's name, so its packs fit as they are) ----
+}  // namespace mkwvk
+#include <condition_variable>
+#include <filesystem>
+#include <string>
+#include <unordered_map>
+#include <wincodec.h>
+#include "tex_pack.h"
+namespace mkwvk {
+namespace texpack {
+constexpr uint64_t kPackBudget = 3ull << 30;
+/// A pack file's picture as RGBA8 through Windows' WIC (false: not a picture this reads). (Triforce: its Mods page's
+/// mods::decode_picture, which this fork does not have; the same WIC steps.) The calling thread has COM (the decoder's own)
+bool decode_png(const std::string& bytes, std::vector<unsigned char>& rgba, int* w, int* h) {
+    static const CLSID kFactory = {0xcacaf262, 0x9370, 0x4615, {0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}};   // (CLSID_WICImagingFactory)
+    IWICImagingFactory* f = nullptr;
+    if (FAILED(CoCreateInstance(kFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), (void**)&f)) || !f) return false;
+    bool ok = false;
+    IWICStream* s = nullptr;
+    IWICBitmapDecoder* d = nullptr;
+    IWICBitmapFrameDecode* fr = nullptr;
+    IWICFormatConverter* c = nullptr;
+    UINT uw = 0, uh = 0;
+    if (SUCCEEDED(f->CreateStream(&s)) && SUCCEEDED(s->InitializeFromMemory((BYTE*)bytes.data(), (DWORD)bytes.size())) &&
+        SUCCEEDED(f->CreateDecoderFromStream(s, nullptr, WICDecodeMetadataCacheOnDemand, &d)) && SUCCEEDED(d->GetFrame(0, &fr)) &&
+        SUCCEEDED(fr->GetSize(&uw, &uh)) && uw && uh && uw <= (1u << 14) && uh <= (1u << 14) && SUCCEEDED(f->CreateFormatConverter(&c)) &&
+        SUCCEEDED(c->Initialize(fr, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        rgba.resize((size_t)uw * uh * 4);
+        ok = SUCCEEDED(c->CopyPixels(nullptr, uw * 4, (UINT)rgba.size(), rgba.data()));
+        *w = (int)uw, *h = (int)uh;
+    }
+    if (c) c->Release();
+    if (fr) fr->Release();
+    if (d) d->Release();
+    if (s) s->Release();
+    f->Release();
+    if (!ok) rgba.clear();
+    return ok;
+}
+struct Decoded {
+    int w = 0, h = 0;
+    std::vector<unsigned char> rgba;
+    // (the pack's own smaller levels, <key>_m1.png on, when it has them: each half the one before, or the list stops there)
+    std::vector<Decoded> more;
+};
+// (Triforce, 11-25: a decoded file is held only until its image is made (take), or kKeepFrames when no look takes it; the decoder
+// waits while kRamCap of them are held; the images made in one present stay under kMakeBudget of staging; and the textures whose
+// file came go stale together every kFlipEvery presents)
+constexpr uint64_t kRamCap = 768ull << 20;
+constexpr uint64_t kMakeBudget = 96ull << 20;
+constexpr uint64_t kFlipEvery = 8;
+constexpr uint64_t kKeepFrames = 240;
+constexpr uint64_t kRetryFrames = 600;
+struct Held {
+    std::shared_ptr<Decoded> d;
+    uint64_t bytes = 0, frame = 0;
+};
+std::mutex mu;
+std::condition_variable cv;
+std::deque<uint64_t> queue;
+std::unordered_set<uint64_t> index, asked;
+std::unordered_map<uint64_t, Held> done;
+std::vector<std::pair<Texture*, uint32_t>> waiting;
+std::vector<std::pair<Texture*, uint32_t>> retry;
+std::atomic<uint64_t> done_count{0}, done_bytes{0}, frame_no{0};
+uint64_t bytes = 0;      // (the pack's images' video memory; the replay thread's)
+uint64_t made_now = 0;   // (the staging of the images made in this present)
+std::filesystem::path folder;
+std::string read_file(const std::filesystem::path& p) {
+    std::string b;
+    if (FILE* f = _wfopen(p.c_str(), L"rb")) {
+        fseek(f, 0, SEEK_END);
+        const long size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (size > 0) {
+            b.resize((size_t)size);
+            if (fread(b.data(), 1, b.size(), f) != b.size()) b.clear();
+        }
+        fclose(f);
+    }
+    return b;
+}
+bool on() {
+    static const bool v = [] {
+        if (const char* e = getenv("RX_VK_TEX_PACK"); e && !strcmp(e, "0")) return false;
+        std::wstring exe(32768, L'\0');
+        const DWORD n = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
+        exe.resize(n && n < exe.size() ? n : 0);
+        std::filesystem::path dir = std::filesystem::path(exe).parent_path();
+        if (!_wcsicmp(dir.filename().c_str(), L"bin") && std::filesystem::exists(dir.parent_path() / L"image.bin")) dir = dir.parent_path();
+        folder = dir / L"triforce_texpack";
+        {
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+                const std::string name = it->path().filename().string();
+                char* stop = nullptr;
+                const unsigned long long k = strtoull(name.c_str(), &stop, 16);
+                if (stop == name.c_str() + 16 && !strcmp(stop, ".png")) index.insert(k);
+            }
+        }
+        logf("vk: Evil HD texture pack: %zu textures in %s (Triforce's loader)", index.size(), folder.string().c_str());
+        if (index.empty()) return false;
+        std::thread([] {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);   // (WIC, this thread's)
+            for (;;) {
+                uint64_t k;
+                {
+                    std::unique_lock lk(mu);
+                    cv.wait(lk, [] { return !queue.empty() && done_bytes.load(std::memory_order_relaxed) < kRamCap; });
+                    k = queue.front();
+                    queue.pop_front();
+                }
+                char name[24];
+                tex_pack::file_name(k, name);
+                auto d = std::make_shared<Decoded>();
+                const std::string bytes_in = read_file(folder / name);
+                if (bytes_in.empty() || !decode_png(bytes_in, d->rgba, &d->w, &d->h)) d->w = d->h = 0;
+                for (int m = 1; d->w && m < 16; m++) {
+                    char more[40];
+                    std::snprintf(more, sizeof more, "%016llx_m%d.png", (unsigned long long)k, m);
+                    const std::string b = read_file(folder / more);
+                    Decoded l;
+                    const int pw = m == 1 ? d->w : d->more.back().w, ph = m == 1 ? d->h : d->more.back().h;
+                    if (b.empty() || !decode_png(b, l.rgba, &l.w, &l.h) || l.w != std::max(1, pw / 2) || l.h != std::max(1, ph / 2)) break;
+                    d->more.push_back(std::move(l));
+                }
+                uint64_t held = d->rgba.size();
+                for (const auto& l : d->more) held += l.rgba.size();
+                {
+                    std::lock_guard lk(mu);
+                    asked.insert(k);
+                    Held& hh = done[k];
+                    done_bytes -= hh.bytes;
+                    hh = {d, held, frame_no.load(std::memory_order_relaxed)};
+                    done_bytes += held;
+                }
+                done_count.fetch_add(1, std::memory_order_release);
+            }
+        }).detach();
+        return true;
+    }();
+    return v;
+}
+bool log_on() {
+    static const bool v = getenv("RX_VK_TEX_PACK_LOG") != nullptr;
+    return v;
+}
+void let_go_locked(uint64_t k) {
+    asked.erase(k);
+    const auto it = done.find(k);
+    if (it == done.end()) return;
+    done_bytes -= it->second.bytes;
+    done.erase(it);
+    cv.notify_all();
+}
+std::shared_ptr<Decoded> take(uint64_t k) {
+    std::lock_guard lk(mu);
+    const auto it = done.find(k);
+    if (it == done.end()) return nullptr;
+    std::shared_ptr<Decoded> d = std::move(it->second.d);
+    let_go_locked(k);
+    return d;
+}
+void let_go(uint64_t k) {
+    std::lock_guard lk(mu);
+    let_go_locked(k);
+}
+void ask(uint64_t k) {
+    std::lock_guard lk(mu);
+    if (!asked.insert(k).second) return;
+    queue.push_back(k);
+    cv.notify_all();
+}
+void want(Texture* tex) {
+    tex->pack_state = 2;
+    ask(tex->pack_key);
+    std::lock_guard lk(mu);
+    if (done.count(tex->pack_key)) tex->pack_state = 3;
+    else waiting.push_back({tex, tex->id});
+}
+void later(Texture* tex) {
+    tex->pack_state = 2;
+    std::lock_guard lk(mu);
+    retry.push_back({tex, tex->id});
+}
+void forget(Texture* tex) {
+    std::lock_guard lk(mu);
+    for (auto* list : {&waiting, &retry})
+        for (size_t i = 0; i < list->size(); i++)
+            if ((*list)[i].first == tex) (*list)[i] = list->back(), list->pop_back(), i--;
+}
+/// (texture_frame) every kFlipEvery presents: the waiting textures whose file is decoded now, and those put off to a later present,
+/// go stale together so their next look makes the pack's image; files no look took in kKeepFrames are let go
+void frame() {
+    const uint64_t f = frame_no.fetch_add(1, std::memory_order_relaxed) + 1;
+    made_now = 0;
+    if (f % kFlipEvery) return;
+    std::lock_guard lk(mu);
+    for (const auto& r : retry)
+        if (r.first->id == r.second && r.first->pack_state == 2) r.first->pack_state = 3, destroy_gen_bump(r.first);
+    retry.clear();
+    for (size_t i = 0; i < waiting.size(); i++) {
+        Texture* t = waiting[i].first;
+        if (t->id != waiting[i].second || !done.count(t->pack_key)) continue;
+        t->pack_state = 3;
+        destroy_gen_bump(t);
+        waiting[i] = waiting.back(), waiting.pop_back(), i--;
+    }
+    for (auto it = done.begin(); it != done.end();) {
+        if (f - it->second.frame > kKeepFrames) {
+            done_bytes -= it->second.bytes;
+            asked.erase(it->first);
+            it = done.erase(it);
+            cv.notify_all();
+        } else
+            ++it;
+    }
+}
+bool srgb(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_BC1_RGB_SRGB_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK:
+        return true;
+    default:
+        return f >= VK_FORMAT_ASTC_4x4_SRGB_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && ((f - VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & 1);
+    }
+}
+}  // namespace texpack
+
+/// The pack's view of a texture sampled flat (type 2D, one layer) while Evil HD is on: the game's levels from level0, nlevels of
+/// them, as the image twice its size has them (its level L is the game's L - 1). VK_NULL_HANDLE: the game's own view
+VkImageView pack_view(Texture* tex, VkFormat f, uint32_t level0, uint32_t nlevels, const VkComponentMapping& cm, VkFormat* format_out) {
+    if (tex->pack_state == 1 || !texpack::on()) return VK_NULL_HANDLE;
+    const uint32_t fw = tex->width << tex->skip, fh = tex->height << tex->skip;
+    if (tex->type != VK_IMAGE_TYPE_2D || tex->layers != 1 || tex->cube || tex->sparse || tex->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        tex->samples != VK_SAMPLE_COUNT_1_BIT || !tex_pack::wanted(true, 1, true, fw, fh)) {
+        tex->pack_state = 1;
+        return VK_NULL_HANDLE;
+    }
+    if (tex->gpu_written || tex->first_render_frame || !tex->uploaded) return VK_NULL_HANDLE;   // (not now)
+    if (tex->pack_state == 0) {   // (its key, once: the first bytes of its level 0 in the game's memory)
+        std::vector<uint8_t> scratch;
+        const uint64_t n = std::min<uint64_t>(tex->guest_size, tex_pack::kHashBytes);
+        const uint8_t* b = n ? guest_bytes(tex->gpu, n, scratch) : nullptr;
+        tex->pack_key = b ? tex_pack::key(b, (size_t)n, fw, fh) : 0;
+        const bool have = b && texpack::index.count(tex->pack_key);
+        if (texpack::log_on()) {
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 6000)
+                logf("vk: texture pack: key %016llx %ux%u NVN %#x %s", (unsigned long long)tex->pack_key, fw, fh, tex->nvn_format,
+                     have ? "in the pack" : "not in the pack");
+        }
+        if (!have) {
+            tex->pack_state = 1;
+            return VK_NULL_HANDLE;
+        }
+        texpack::want(tex);
+    }
+    const uint64_t want_need = (uint64_t)fw * tex_pack::kScale * fh * tex_pack::kScale * 4 * 4 / 3;
+    if (tex->pack_state == 4 && texpack::frame_no.load(std::memory_order_relaxed) >= tex->pack_retry_at &&
+        texpack::bytes + want_need <= texpack::kPackBudget)
+        texpack::want(tex);
+    if (tex->pack_state != 3) return VK_NULL_HANDLE;
+    if (!tex->hd) {
+        if (texpack::bytes + want_need > texpack::kPackBudget) {
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1) < 4) logf("vk: texture pack: its %llu MB of video memory are used: the game's own textures from here",
+                                            (unsigned long long)(texpack::bytes >> 20));
+            texpack::let_go(tex->pack_key);
+            tex->pack_state = 4, tex->pack_retry_at = texpack::frame_no.load(std::memory_order_relaxed) + texpack::kRetryFrames;
+            return VK_NULL_HANDLE;
+        }
+        if (texpack::made_now && texpack::made_now + want_need > texpack::kMakeBudget) {
+            texpack::later(tex);
+            return VK_NULL_HANDLE;
+        }
+        const auto d = texpack::take(tex->pack_key);
+        if (!d) {
+            texpack::want(tex);
+            return VK_NULL_HANDLE;
+        }
+        if (d->w != (int)(fw * tex_pack::kScale) || d->h != (int)(fh * tex_pack::kScale)) {
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1) < 16)
+                logf("vk: texture pack: %016llx is %dx%d, not twice %ux%u: the game's own", (unsigned long long)tex->pack_key, d->w, d->h, fw, fh);
+            tex->pack_state = 1;
+            return VK_NULL_HANDLE;
+        }
+        const uint32_t w = (uint32_t)d->w, h = (uint32_t)d->h;
+        uint32_t levels = 1;
+        while (levels < tex->levels + tex->skip + 1 && (std::max(w, h) >> levels)) levels++;
+        const uint64_t need = (uint64_t)w * h * 4 * 4 / 3;
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D, ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ci.extent = {w, h, 1}, ci.mipLevels = levels, ci.arrayLayers = 1, ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;   // (seen as sRGB where the game's view is)
+        uint64_t staged = (uint64_t)w * h * 4;
+        uint32_t own = 1;
+        for (const auto& l : d->more)
+            if (own < levels) staged += ((uint64_t)l.w * l.h * 4 + 255) & ~255ull, own++;
+        const Staging s = staging(staged + 256, 256);
+        if (!s.buffer || !create_image(ci, tex->hd, tex->hd_alloc)) {
+            tex->hd = VK_NULL_HANDLE, tex->hd_alloc = nullptr;
+            return VK_NULL_HANDLE;
+        }
+        std::vector<VkBufferImageCopy> regions;
+        {
+            uint64_t at = 0;
+            for (uint32_t l = 0; l < own; l++) {
+                const texpack::Decoded& src = l == 0 ? *d : d->more[l - 1];
+                std::memcpy(s.data + at, src.rgba.data(), (size_t)src.w * src.h * 4);
+                VkBufferImageCopy r{};
+                r.bufferOffset = s.offset + at;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+                r.imageExtent = {(uint32_t)src.w, (uint32_t)src.h, 1};
+                regions.push_back(r);
+                at += ((uint64_t)src.w * src.h * 4 + 255) & ~255ull;
+            }
+        }
+        {   // (its first layout change in queue order for a parallel replay's worker)
+            InitRedirect redirect;
+            VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = tex->hd;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.imageMemoryBarrierCount = 1, di.pImageMemoryBarriers = &b;
+            vkCmdPipelineBarrier2(upload_cmd(), &di);
+        }
+        VkCommandBuffer cmd = upload_cmd();
+        vkCmdCopyBufferToImage(cmd, s.buffer, tex->hd, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
+        for (uint32_t l = own; l < levels; l++) {
+            full_barrier(cmd, "barrier (Evil HD's texture pack: a level made)");
+            VkImageBlit bl{};
+            bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l - 1, 0, 1};
+            bl.srcOffsets[1] = {(int32_t)std::max(1u, w >> (l - 1)), (int32_t)std::max(1u, h >> (l - 1)), 1};
+            bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+            bl.dstOffsets[1] = {(int32_t)std::max(1u, w >> l), (int32_t)std::max(1u, h >> l), 1};
+            vkCmdBlitImage(cmd, tex->hd, VK_IMAGE_LAYOUT_GENERAL, tex->hd, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+        }
+        full_barrier(cmd, "barrier (Evil HD's texture pack: made)");
+        tex->hd_levels = levels, tex->hd_bytes = need;
+        texpack::bytes += need;
+        texpack::made_now += staged;
+        static std::atomic<int> made{0};
+        const int m = made.fetch_add(1) + 1;
+        if (m <= 8 || !(m & (m - 1)))
+            logf("vk: texture pack: %d made so far (%016llx, %ux%u from %ux%u; %llu MB in all; decoded files held %llu MB)", m,
+                 (unsigned long long)tex->pack_key, w, h, fw, fh, (unsigned long long)(texpack::bytes >> 20),
+                 (unsigned long long)(texpack::done_bytes.load(std::memory_order_relaxed) >> 20));
+    }
+    const uint32_t l0 = std::min(level0 + tex->skip, tex->hd_levels - 1);
+    const uint32_t nl = std::clamp<uint32_t>(nlevels + 1, 1, tex->hd_levels - l0);
+    const VkFormat hf = texpack::srgb(f) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    uint64_t key = mix((uint64_t)hf, (uint64_t)l0 << 32 | nl);
+    key = mix(key, (uint64_t)cm.r << 24 | (uint64_t)cm.g << 16 | (uint64_t)cm.b << 8 | cm.a);
+    if (format_out) *format_out = hf;
+    const auto it = tex->hd_views.find(key);
+    if (it != tex->hd_views.end()) return it->second;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = tex->hd, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = hf, vi.components = cm;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, l0, nl, 0, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    if (vkCreateImageView(dev.device, &vi, nullptr, &view) != VK_SUCCESS) view = VK_NULL_HANDLE;
+    tex->hd_views[key] = view;
+    return view;
+}
+void texpack_gone(Texture& tex) {
+    if (tex.pack_state == 2) texpack::forget(&tex);
+    if (!tex.hd) return;
+    Dead t{tex.last_value, tex.hd, tex.hd_alloc, {}, {}};
+    for (auto& kv : tex.hd_views)
+        if (kv.second) t.views.push_back(kv.second);
+    dead.push_back(std::move(t));
+    texpack::bytes -= std::min(texpack::bytes, (uint64_t)tex.hd_bytes);
+    tex.hd = VK_NULL_HANDLE, tex.hd_alloc = nullptr, tex.hd_views.clear(), tex.hd_bytes = 0;
+}
+/// (texture_frame) decoded files' textures, and Evil HD turned: the views that had the game's or the pack's image go stale
+void texpack_tick() {
+    if (!texpack::on()) return;
+    texpack::frame();
+    static int was = -1;
+    const int now = evil_hd_now();
+    if (was >= 0 && now != was) {
+        const uint64_t before = texpack::bytes;
+        for (auto& kv : textures) {
+            if (!kv.second || !(kv.second->hd || kv.second->pack_state == 3)) continue;
+            destroy_gen_bump(kv.second.get());
+            if (!now && kv.second->hd) texpack_gone(*kv.second), kv.second->pack_state = 3;
+        }
+        if (!now && before) logf("vk: texture pack: Evil HD off: its %llu MB of video memory let go", (unsigned long long)(before >> 20));
+    }
+    was = now;
+}
+
 VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkImageViewType type, ViewUse use,
                          VkFormat* format_out, VkFormat force_format) {
     if (!tex) return VK_NULL_HANDLE;
@@ -4557,6 +4970,9 @@ VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkIm
                  nf, (int)f, sw[0], sw[1], sw[2], sw[3], d.swizzle_r, d.swizzle_g, d.swizzle_b, d.swizzle_a,
                  v && v->set_swizzle ? 1 : 0);
     }
+    // (fork, after Triforce ecb4d5cc9: Evil HD's texture pack, a flat colour texture it has an upscale of, from that one's image)
+    if (use == ViewUse::Sample && type == VK_IMAGE_VIEW_TYPE_2D && nlayers == 1 && evil_hd_now())
+        if (const VkImageView hv = pack_view(tex, f, level0, nlevels, cm, format_out)) return hv;
     uint64_t key = mix((uint64_t)use, (uint64_t)type);
     key = mix(key, (uint64_t)f << 32 | aspect);
     key = mix(key, (uint64_t)level0 << 48 | (uint64_t)nlevels << 32 | (uint64_t)layer0 << 16 | nlayers);
@@ -5970,6 +6386,7 @@ void texture_complete_writes(uint64_t completed) {
     gpu_hist.complete(completed);
 }
 void texture_frame(uint64_t completed) {
+    texpack_tick();   // (fork, after Triforce ecb4d5cc9: Evil HD's texture pack)
     ledger_frame();   // (RX_VK_LEDGER)
     upload_frame_report();
     if (bcc_cap() || bcd_on()) {   // (TICK-051: the BC cache's entries let go, and every 600 frames what it did)

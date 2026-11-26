@@ -104,6 +104,15 @@ struct Texture {
     bool vw_listed = false;   // (in the list of GPU-written textures of virtual pools: texture_flush_to_guest)
     uint64_t pool_key = 0;    // (a render target's image: its create info's key in the pool it goes to when the texture does)
     std::unordered_map<uint64_t, VkImageView> views;
+    // (fork, after Triforce ecb4d5cc9, GPL-3.0-or-later: Evil HD's texture pack, vk_texture.cpp pack_view) 0 not looked at, 1 never the
+    // pack's, 2 its file being decoded, 3 decoded (its image made at its next sampled view), 4 turned away by the budget till pack_retry_at
+    int pack_state = 0;
+    uint64_t pack_key = 0, pack_retry_at = 0;
+    VkImage hd = VK_NULL_HANDLE;   // (the pack's image, twice each way, RGBA8, and its views)
+    VmaAllocation hd_alloc = nullptr;
+    uint32_t hd_levels = 0;
+    uint64_t hd_bytes = 0;
+    std::unordered_map<uint64_t, VkImageView> hd_views;
 };
 
 /// Makes texels [x, x + w) x [y, y + h) of level `level`, layers [first, first + count), of a sparse texture resident
