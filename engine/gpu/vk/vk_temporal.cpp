@@ -802,8 +802,11 @@ void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t he
     // (only a size the gameplay upscale's output can come from: 1 to 3 times smaller. A smaller target with a camera (the
     // pause screen's model views, a reflection) is never the scene; one this size that is not either is left by the checks
     // below: the format, the camera's own size and perspective, the largest in the frame, and the upscale's input)
-    if (!color0 || !depth || !camera || camera_size < 0x230 || !temporal_scene_size(width, height)) return;
-    if (!temporal_scene_format(color0->format) || !temporal_wanted()) return;
+    // (fork, after Triforce ecb4d5cc9's (GPL-3.0-or-later): Evil HD's ambient occlusion and shafts with no upscaler, in the game's
+    // SMAA composition (vk_aa.cpp ao_after): the upscale's output is never seen, so any size; the largest of the frame still wins)
+    const bool ao_only = evil_hd_now() && !temporal_wanted();
+    if (!color0 || !depth || !camera || camera_size < 0x230 || (!ao_only && !temporal_scene_size(width, height))) return;
+    if (!temporal_scene_format(color0->format) || !(temporal_wanted() || ao_only)) return;
     State& s = st();
     std::lock_guard lk(s.mu);
     const uint64_t now = texture_frame_no();
@@ -1025,6 +1028,36 @@ void temporal_note_cascade(uint64_t camera, uint64_t camera_size, uint32_t width
         logf("vk: Evil HD: the sun's direction (%.3f, %.3f, %.3f) from the shadow cascades (%u, layer %u, frame %llu)", (double)c[8],
              (double)c[9], (double)c[10], width, layer, (unsigned long long)now);
     }
+}
+
+/// (fork, after Triforce ecb4d5cc9's temporal_ao_camera, GPL-3.0-or-later) The scene's depth and camera at the composition's
+/// size, for Evil HD's occlusion and shafts with no upscaler (vk_aa.cpp ao_after). false: no scene of that size this frame
+bool temporal_ao_camera(uint32_t width, uint32_t height, TemporalAoCamera* out) {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    const Camera cam = s.cam;
+    if (!cam.valid || !cam.depth || !cam.frame || texture_frame_no() - cam.frame > 1 || cam.depth_gen != texture_destroy_generation())
+        return false;
+    if (cam.width != width || cam.height != height || cam.depth->width != width || cam.depth->height != height ||
+        !(cam.depth->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || cam.depth->samples != VK_SAMPLE_COUNT_1_BIT ||
+        !(cam.depth->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
+        return false;
+    float projection[16];
+    std::memcpy(projection, cam.projection, sizeof projection);
+    dlss_math::unjitter(projection, cam.jitter);
+    fsr3_math::Camera c;
+    if (!fsr3_math::camera_from_projection(projection, c)) return false;
+    const VkImageView v = depth_view(cam.depth);
+    if (!v) return false;
+    out->depth = v;
+    out->a = c.device_to_view_depth[0], out->b = c.device_to_view_depth[1], out->flip = c.flip_depth;
+    out->inv_p00 = c.device_to_view_depth[2], out->inv_p11 = c.device_to_view_depth[3];
+    out->near_z = c.near_plane, out->far_z = c.far_plane;
+    std::memcpy(out->vp, cam.current, sizeof out->vp);
+    const uint64_t seen = sun_frame.load(std::memory_order_relaxed);
+    out->sun_ok = seen && texture_frame_no() - seen < 1800;
+    for (int k = 0; k < 3; k++) { const uint32_t u = sun_bits[k].load(std::memory_order_relaxed); std::memcpy(&out->sun[k], &u, 4); }
+    return true;
 }
 
 namespace {

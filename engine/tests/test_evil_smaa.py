@@ -1,4 +1,4 @@
-"""(fork, 2026-11-26) Evil HD's SMAA Ultra, adapted from Triforce ecb4d5cc9 (v0.8.3; gpu/vk/vk_aa.cpp, aa_rows.h, vk_draw.cpp
+﻿"""(fork, 2026-11-26) Evil HD's SMAA Ultra, adapted from Triforce ecb4d5cc9 (v0.8.3; gpu/vk/vk_aa.cpp, aa_rows.h, vk_draw.cpp
 aa_stand_in, shaders/smaa_*.comp; GPL-3.0-or-later, git.triforceproject.com/triforce/source; credit to the Triforce developers).
 gpu/vk/aa_rows.h's rule compiled alone (no game), and the wiring read from the sources:
 
@@ -6,7 +6,7 @@ gpu/vk/aa_rows.h's rule compiled alone (no game), and the wiring read from the s
 - Under DLSS, DLAA or FSR the game's own SMAA runs as before (Triforce leaves it out there; this fork does not).
 - The game's three programs by their keys; the composition's two ends found among its bindings, nothing guessed.
 - The edge and weight passes are left out only after a composition was replaced, never with RX_VK_AA_KEEP=1.
-- No ambient occlusion or light shafts from vk_aa.cpp (this fork runs them in vk_temporal.cpp evil_before_engine).
+- Ambient occlusion and light shafts from vk_aa.cpp with no upscaler (Triforce's); under an upscaler vk_temporal.cpp evil_before_engine.
 - SMAA's source and lookup tables are the bytes Triforce names (sha256), and every adapted file carries the credit.
 
     python -I -B tests/test_evil_smaa.py [--cxx g++]
@@ -108,8 +108,10 @@ def main():
     code = "\n".join(line.split("//")[0] for line in aa.splitlines())   # (the code without its comments)
     assert "ar::choice(evil_hd_now(), env_choice())" in aa, "the choice is Evil HD's, RX_VK_AA over it"
     assert "ar::effective(choice_now(), upscaler_now(), env_choice() >= 0)" in aa, "the upscaler rule decides the frame's mode"
-    for gone in ("ao_after", "shafts_after", "P_AO", "evil_ao_comp_spv.h", "n64_"):
-        assert gone not in code, f"vk_aa.cpp: {gone} is Triforce's, not this fork's"
+    assert "n64_" not in code, "vk_aa.cpp: N64 Classic is Triforce's, not this fork's"
+    # (fork, 11-26: Triforce's occlusion and shafts in the composition with no upscaler, after both of its stores)
+    assert code.count("if (evil_hd_now()) ao_after(s, cmd, src, dst, w, h);") == 2, "ao_after after the store and after SMAA's blend"
+    assert "temporal_ao_camera(w, h, &cam)" in code and "P_SHAFTS" in code, "the occlusion from the scene's camera, then the shafts"
     assert "extern_guarded_compute(VK_NULL_HANDLE" in aa, "the pipelines through the guarded creation"
 
     draw = (VK / "vk_draw.cpp").read_text(encoding="utf-8")
@@ -145,7 +147,7 @@ def main():
     for n in ("aa_post", "smaa_luma", "smaa_edge", "smaa_weight", "smaa_blend"):
         spv = (sh / f"{n}_comp_spv.h").read_text(encoding="utf-8")
         assert f"{n.upper()}_COMP_SPV[]" in spv and "0x07230203" in spv, f"{n}_comp_spv.h: compiled SPIR-V"
-    print("PASS: Evil HD's SMAA wiring: the hooks in vk_draw.cpp, no AO from vk_aa.cpp, SMAA's bytes, the credit")
+    print("PASS: Evil HD's SMAA wiring: the hooks in vk_draw.cpp, AO in the composition, SMAA's bytes, the credit")
 
 
 if __name__ == "__main__":

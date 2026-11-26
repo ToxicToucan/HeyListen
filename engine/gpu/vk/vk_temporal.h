@@ -36,6 +36,18 @@ bool temporal_full_scale();
 
 /// A draw into a scene-sized target (colour target 0 and the depth target), with the vertex stage's uniform buffer 3 at
 /// `camera` (its size): the camera of the frame, when that buffer holds one
+/// (fork, after Triforce ecb4d5cc9's, GPL-3.0-or-later) The scene's depth and camera for Evil HD's occlusion and shafts in the
+/// game's SMAA composition (vk_aa.cpp ao_after, no upscaler): view distance = b / (d - a), d flipped when flip; vp the scene's
+/// view-projection (row major, as the game's block), sun its direction from the cascades (sun_ok: seen in the last 30 s)
+struct TemporalAoCamera {
+    VkImageView depth = VK_NULL_HANDLE;
+    float a = 0.0f, b = 0.0f, inv_p00 = 0.0f, inv_p11 = 0.0f;
+    bool flip = false;
+    float near_z = 0.0f, far_z = 0.0f;
+    float vp[16]{}, sun[3]{};
+    bool sun_ok = false;
+};
+bool temporal_ao_camera(uint32_t width, uint32_t height, TemporalAoCamera* out);
 /// (fork, after Triforce ecb4d5cc9: Evil HD's light shafts) A draw into the sun's shadow cascades (square, depth only, wider than
 /// 768): its vertex camera block, whose third row of the light's view points at the sun
 void temporal_note_cascade(uint64_t camera, uint64_t camera_size, uint32_t width, uint32_t layer);
