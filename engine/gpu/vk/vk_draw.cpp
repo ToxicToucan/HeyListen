@@ -8447,6 +8447,10 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         temporal_note_scene_draw(at.color[0], at.width, at.height, at.depth, s.ubo[0][0].addr, s.ubo[0][0].size);
         fsr3_inputs::note_scene_draw(at.color[0], at.width, at.height, at.depth, s.ubo[0][0].addr, s.ubo[0][0].size);
     }
+    // (fork, after Triforce ecb4d5cc9's: Evil HD's light shafts, the sun's cascades' camera for its direction: a depth-only square
+    // draw wider than 768, vk_temporal.cpp temporal_note_cascade)
+    if (!at.n && at.depth && at.width == at.height && at.width > 768 && evil_hd_now())
+        temporal_note_cascade(s.ubo[0][0].addr, s.ubo[0][0].size, at.width, at.depth_layer);
     uint8_t types[8];
     for (int i = 0; i < 8; i++) {
         const VkFormat f = i < at.n ? at.color_format[i] : VK_FORMAT_UNDEFINED;

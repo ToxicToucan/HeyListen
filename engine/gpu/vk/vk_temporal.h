@@ -36,6 +36,9 @@ bool temporal_full_scale();
 
 /// A draw into a scene-sized target (colour target 0 and the depth target), with the vertex stage's uniform buffer 3 at
 /// `camera` (its size): the camera of the frame, when that buffer holds one
+/// (fork, after Triforce ecb4d5cc9: Evil HD's light shafts) A draw into the sun's shadow cascades (square, depth only, wider than
+/// 768): its vertex camera block, whose third row of the light's view points at the sun
+void temporal_note_cascade(uint64_t camera, uint64_t camera_size, uint32_t width, uint32_t layer);
 void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t height, Texture* depth, uint64_t camera,
                               uint64_t camera_size);
 /// Whether a target of width x height can be the scene the gameplay upscale takes (1 to 3 times smaller than its output, as

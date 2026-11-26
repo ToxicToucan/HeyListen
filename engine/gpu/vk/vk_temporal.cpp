@@ -72,6 +72,10 @@
 #include "shaders/dlss_out_comp_spv.h"
 #include "shaders/dlss_out_rgba_comp_spv.h"
 #include "shaders/dlss_prep_comp_spv.h"
+// (fork, 2026-11-26, after Triforce ecb4d5cc9, GPL-3.0-or-later: Evil HD's ambient occlusion and light shafts under the upscalers)
+#include "shaders/evil_ao_comp_spv.h"
+#include "shaders/evil_apply_dlss_comp_spv.h"
+#include "shaders/evil_shafts_dlss_comp_spv.h"
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
@@ -270,6 +274,13 @@ struct State {
     std::vector<Dead> dead;   // (what work in flight may still use: freed a few frames on)
     uint64_t asked = 0;       // (the frame an upscale last asked for an engine: temporal_idle)
     std::atomic<bool> holding{false};   // (an engine's state, images or frees still to do: temporal_idle has something to let go)
+    // (fork, after Triforce ecb4d5cc9: Evil HD's ambient occlusion and light shafts on the engine's colour input, evil_before_engine)
+    int evil = 0;   // (0 not tried, 1 made, -1 could not be)
+    VkDescriptorSetLayout evil_ao_set = VK_NULL_HANDLE, evil_shafts_set = VK_NULL_HANDLE, evil_apply_set = VK_NULL_HANDLE;
+    VkPipelineLayout evil_ao_layout = VK_NULL_HANDLE, evil_shafts_layout = VK_NULL_HANDLE, evil_apply_layout = VK_NULL_HANDLE;
+    VkPipeline evil_ao = VK_NULL_HANDLE, evil_shafts = VK_NULL_HANDLE, evil_apply = VK_NULL_HANDLE;
+    Image evil_ao_image, evil_shafts_image;
+    bool evil_told = false;
 };
 State& st() {
     // (never destroyed: Hookshot leaves through ExitProcess / exit() with the device alive, and `dead` may still hold an
@@ -983,6 +994,202 @@ void temporal_note_skinned_draw(const SkinnedDraw& k) {
     s.skins.push_back(std::move(d));
 }
 
+// ---- (fork, 2026-11-26) Evil HD's ambient occlusion and light shafts under DLSS / DLAA / FSR. Adapted from Triforce ecb4d5cc9
+// (v0.8.3; gpu/vk/vk_aa.cpp ao_after / shafts_after / sun_on_screen, vk_temporal.cpp temporal_note_cascade; GPL-3.0-or-later,
+// git.triforceproject.com/triforce/source; credit to the Triforce developers). Triforce runs them in the game's SMAA composition,
+// which an upscaler replaces; here they go on the engine's own colour input (s.color, after dlss_prep) with the scene's depth,
+// before the engine reads it: its history then carries them like the rest of the picture. Tunings as Triforce's (RX_VK_EVIL_AO=0
+// off or "radius,strength,far,bounce", RX_VK_EVIL_SHAFTS=<0..4>, RX_VK_EVIL_AO_SHOW=1 occlusion alone, RX_VK_EVIL_LOG=1) ----
+namespace {
+std::atomic<uint64_t> sun_frame{0};
+std::atomic<uint32_t> sun_bits[3] = {0, 0, 0};
+}  // namespace
+void temporal_note_cascade(uint64_t camera, uint64_t camera_size, uint32_t width, uint32_t layer) {
+    // (once a frame: the light's view is the same for every cascade draw of a frame)
+    const uint64_t now = texture_frame_no();
+    if (!camera || camera_size < 0x70 || sun_frame.load(std::memory_order_relaxed) == now) return;
+    float c[28];
+    if (!memory_read_as_submitted(camera, c, sizeof c)) return;
+    // (a rotation: three rows of length 1, at right angles; else not the light's view)
+    const auto dot3 = [&](int i, int j) { return c[i * 4] * c[j * 4] + c[i * 4 + 1] * c[j * 4 + 1] + c[i * 4 + 2] * c[j * 4 + 2]; };
+    for (int i = 0; i < 3; i++)
+        if (std::fabs(dot3(i, i) - 1.0f) > 0.01f) return;
+    if (std::fabs(dot3(0, 1)) > 0.01f || std::fabs(dot3(0, 2)) > 0.01f || std::fabs(dot3(1, 2)) > 0.01f) return;
+    // (and an orthographic projection after it, last row (0, 0, 0, 1): the sun's; a lantern's perspective one is not)
+    if (c[24] != 0.0f || c[25] != 0.0f || c[26] != 0.0f || c[27] != 1.0f) return;
+    for (int k = 0; k < 3; k++) { uint32_t u; std::memcpy(&u, &c[8 + k], 4); sun_bits[k].store(u, std::memory_order_relaxed); }
+    const uint64_t was = sun_frame.exchange(now, std::memory_order_relaxed);
+    static std::atomic<int> told{0};
+    if (!was || (told.load(std::memory_order_relaxed) < 40 && now % 600 == 0)) {
+        told.fetch_add(1, std::memory_order_relaxed);
+        logf("vk: Evil HD: the sun's direction (%.3f, %.3f, %.3f) from the shadow cascades (%u, layer %u, frame %llu)", (double)c[8],
+             (double)c[9], (double)c[10], width, layer, (unsigned long long)now);
+    }
+}
+
+namespace {
+struct EvilTune {
+    bool on = true;
+    int show = 0;
+    float radius = 1.0f, strength = 3.0f, fade = 80.0f, bounce = 1.5f;   // (Triforce's lab choice, 11-23/24)
+    float shafts = 0.8f;
+    bool flip_sun_y = false;
+};
+const EvilTune& evil_tune() {
+    static const EvilTune t = [] {
+        EvilTune k;
+        if (const char* v = getenv("RX_VK_EVIL_AO_SHOW")) k.show = atoi(v);
+        if (const char* v = getenv("RX_VK_EVIL_SUN_FLIPY")) k.flip_sun_y = atoi(v) != 0;
+        if (const char* v = getenv("RX_VK_EVIL_SHAFTS"); v && *v) {
+            const float x = (float)atof(v);
+            if (x >= 0.0f && x <= 4.0f) k.shafts = x;
+        }
+        const char* e = getenv("RX_VK_EVIL_AO");
+        if (e && !strcmp(e, "0")) k.on = false;
+        else if (e && *e) {
+            float r = k.radius, st_ = k.strength, f = k.fade, b = k.bounce;
+            if (sscanf(e, "%f,%f,%f,%f", &r, &st_, &f, &b) >= 1) {
+                if (r > 0.0f) k.radius = r;
+                if (st_ >= 0.0f && st_ <= 4.0f) k.strength = st_;
+                if (f > 0.0f) k.fade = f;
+                if (b >= 0.0f && b <= 4.0f) k.bounce = b;
+            }
+        }
+        logf("vk: Evil HD under the upscaler: ambient occlusion %s (radius %.2f, strength %.2f, gone by %.0f, bounce %.2f), light shafts %.2f",
+             k.on ? "on" : "off", (double)k.radius, (double)k.strength, (double)k.fade, (double)k.bounce, (double)k.shafts);
+        return k;
+    }();
+    return t;
+}
+/// The sun's place on the screen from its world direction and the scene's view-projection (row major, as the game's block): the
+/// point at infinity clip = VP * (sun, 0); 0 to 1 each way, y down. *facing: the cosine with the view's forward axis (0 behind)
+bool evil_sun_on_screen(const float vp[16], const float sun[3], bool flip_y, float uv[2], float* facing) {
+    const float len = std::sqrt(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
+    if (!(len > 1e-6f)) return false;
+    const float cw = vp[12] * sun[0] + vp[13] * sun[1] + vp[14] * sun[2];
+    *facing = cw / len;
+    if (*facing <= 0.02f) return false;
+    const float cx = vp[0] * sun[0] + vp[1] * sun[1] + vp[2] * sun[2];
+    const float cy = vp[4] * sun[0] + vp[5] * sun[1] + vp[6] * sun[2];
+    const float nx = cx / cw, ny = cy / cw;
+    uv[0] = std::clamp(nx * 0.5f + 0.5f, -2.0f, 3.0f);
+    uv[1] = std::clamp(flip_y ? ny * 0.5f + 0.5f : 0.5f - ny * 0.5f, -2.0f, 3.0f);
+    return true;
+}
+void evil_pass(VkCommandBuffer cmd, VkPipeline pipe, VkPipelineLayout layout, const VkDescriptorImageInfo* info,
+               const VkDescriptorType* types, uint32_t n, const void* pc, uint32_t pc_size, uint32_t w, uint32_t h) {
+    VkWriteDescriptorSet wr[4]{};
+    for (uint32_t i = 0; i < n; i++) {
+        wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr[i].dstBinding = i, wr[i].descriptorCount = 1, wr[i].pImageInfo = &info[i], wr[i].descriptorType = types[i];
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, n, wr);
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc);
+    vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
+}
+/// On s.color (w x h, the engine's input, linear light or square-root encoded: enc) after dlss_prep: the occlusion from the scene's
+/// depth (dview) and the shafts towards the sun, put on it in place. false: nothing done (the reason logged once)
+bool evil_before_engine(VkCommandBuffer cmd, State& s, const Camera& cam, const float projection[16], VkImageView dview, uint32_t w,
+                        uint32_t h, bool enc) {
+    const EvilTune& tune = evil_tune();
+    if (!tune.on && tune.shafts <= 0.0f) return false;
+    if (s.color.width != w || s.color.height != h) return false;
+    fsr3_math::Camera fc;
+    if (!fsr3_math::camera_from_projection(projection, fc)) {
+        static int told = 0;
+        if (told++ < 3) logf("vk: Evil HD under the upscaler: the scene's projection is not one its depth math takes");
+        return false;
+    }
+    const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const VkDescriptorType ao_types[3] = {S, S, I}, apply_types[4] = {S, S, S, I};
+    if (!s.evil) {
+        s.evil = make_pipeline(EVIL_AO_COMP_SPV, sizeof EVIL_AO_COMP_SPV, ao_types, 3, 48, s.evil_ao_set, s.evil_ao_layout, s.evil_ao) &&
+                 make_pipeline(EVIL_SHAFTS_DLSS_COMP_SPV, sizeof EVIL_SHAFTS_DLSS_COMP_SPV, ao_types, 3, 48, s.evil_shafts_set,
+                               s.evil_shafts_layout, s.evil_shafts) &&
+                 make_pipeline(EVIL_APPLY_DLSS_COMP_SPV, sizeof EVIL_APPLY_DLSS_COMP_SPV, apply_types, 4, 52, s.evil_apply_set,
+                               s.evil_apply_layout, s.evil_apply)
+                     ? 1 : -1;
+        if (s.evil < 0) logf("vk: Evil HD under the upscaler: its pipelines could not be made");
+    }
+    if (s.evil < 0) return false;
+    if (!make_image(cmd, s.evil_ao_image, VK_FORMAT_R16G16B16A16_SFLOAT, w, h) ||
+        !make_image(cmd, s.evil_shafts_image, VK_FORMAT_R16G16B16A16_SFLOAT, w, h))
+        return false;
+    const int flip = fc.flip_depth ? 1 : 0;
+    if (!s.evil_told) {
+        s.evil_told = true;
+        logf("vk: Evil HD under the upscaler: occlusion and shafts on its %ux%u %s input (near %.3f, far %.0f)", w, h,
+             enc ? "square-root encoded" : "linear", (double)fc.near_plane, (double)fc.far_plane);
+    }
+    struct {
+        float inv[2];
+        int32_t size[2];
+        float cam[4];
+        float k[4];
+    } ao_pc = {{1.0f / (float)w, 1.0f / (float)h}, {(int32_t)w, (int32_t)h},
+               {fc.device_to_view_depth[0], fc.device_to_view_depth[1], fc.device_to_view_depth[2], fc.device_to_view_depth[3]},
+               {tune.radius, tune.strength, tune.fade, (float)flip}};
+    static_assert(sizeof ao_pc == 48);
+    if (tune.on) {
+        const VkDescriptorImageInfo info[3] = {{s.point, dview, VK_IMAGE_LAYOUT_GENERAL}, {s.point, s.color.view, VK_IMAGE_LAYOUT_GENERAL},
+                                               {VK_NULL_HANDLE, s.evil_ao_image.view, VK_IMAGE_LAYOUT_GENERAL}};
+        evil_pass(cmd, s.evil_ao, s.evil_ao_layout, info, ao_types, 3, &ao_pc, sizeof ao_pc, w, h);
+    }
+    // (the shafts: the sun from the cascades within the last 30 s, in front and above the horizon)
+    bool shafts = false;
+    if (tune.shafts > 0.0f) {
+        const uint64_t seen = sun_frame.load(std::memory_order_relaxed);
+        float sun[3], uv[2], facing = 0.0f;
+        for (int k = 0; k < 3; k++) { const uint32_t u = sun_bits[k].load(std::memory_order_relaxed); std::memcpy(&sun[k], &u, 4); }
+        if (seen && texture_frame_no() - seen < 1800 && evil_sun_on_screen(cam.current, sun, tune.flip_sun_y, uv, &facing)) {
+            const auto smooth = [](float a, float b, float x) {
+                const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+                return t * t * (3.0f - 2.0f * t);
+            };
+            const float fade = smooth(0.05f, 0.35f, facing) * smooth(0.0f, 0.15f, sun[1]);
+            static const bool verbose = getenv("RX_VK_EVIL_LOG") != nullptr;
+            static int told = 0;
+            if (told < (verbose ? 600 : 4) && (told == 0 || texture_frame_no() % (verbose ? 120 : 1800) == 0))
+                told++, logf("vk: Evil HD light shafts: the sun at (%.2f, %.2f) on the screen, %.0f%% in front, %.0f%% of their strength",
+                             (double)uv[0], (double)uv[1], (double)(facing * 100.0f), (double)(fade * 100.0f));
+            if (fade > 0.0f) {
+                struct {
+                    float inv[2];
+                    int32_t size[2];
+                    float cam[4];
+                    float sun[4];
+                } sh_pc = {{1.0f / (float)w, 1.0f / (float)h}, {(int32_t)w, (int32_t)h},
+                           {fc.device_to_view_depth[0], fc.device_to_view_depth[1], (float)(flip | (enc ? 4 : 0)), 0.9f * fc.far_plane},
+                           {uv[0], uv[1], tune.shafts, fade}};
+                static_assert(sizeof sh_pc == 48);
+                const VkDescriptorImageInfo info[3] = {{s.linear, s.color.view, VK_IMAGE_LAYOUT_GENERAL}, {s.point, dview, VK_IMAGE_LAYOUT_GENERAL},
+                                                       {VK_NULL_HANDLE, s.evil_shafts_image.view, VK_IMAGE_LAYOUT_GENERAL}};
+                evil_pass(cmd, s.evil_shafts, s.evil_shafts_layout, info, ao_types, 3, &sh_pc, sizeof sh_pc, w, h);
+                shafts = true;
+            }
+        }
+    }
+    if (!tune.on && !shafts) return false;
+    full_barrier(cmd);   // (the occlusion and the shafts written; s.color read by them before it is written)
+    struct {
+        float inv[2];
+        int32_t size[2];
+        float cam[4];
+        float k[4];
+        float bounce;
+    } ap_pc = {ao_pc.inv[0], ao_pc.inv[1], (int32_t)w, (int32_t)h, ao_pc.cam[0], ao_pc.cam[1], ao_pc.cam[2], ao_pc.cam[3], tune.radius, tune.strength, tune.fade,
+               (float)(flip | (tune.show == 1 ? 2 : 0) | (enc ? 4 : 0) | (shafts ? 8 : 0) | (tune.on ? 16 : 0)), tune.bounce};
+    static_assert(sizeof ap_pc == 52);
+    const VkDescriptorImageInfo info[4] = {{s.point, s.evil_ao_image.view, VK_IMAGE_LAYOUT_GENERAL}, {s.point, dview, VK_IMAGE_LAYOUT_GENERAL},
+                                           {s.point, s.evil_shafts_image.view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {VK_NULL_HANDLE, s.color.view, VK_IMAGE_LAYOUT_GENERAL}};
+    evil_pass(cmd, s.evil_apply, s.evil_apply_layout, info, apply_types, 4, &ap_pc, sizeof ap_pc, w, h);
+    full_barrier(cmd);
+    return true;
+}
+}  // namespace
+
 namespace {
 /// (after Longshot a7621bd7) DLAA before the bloom did not run this frame, so it runs at the network, after the bloom and the
 /// tone map: why, when it changes and every 600th time
@@ -1214,6 +1421,9 @@ bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uin
     full_barrier(cmd);   // (the scene's colour and depth, written before)
     prep();
     full_barrier(cmd);
+    // (fork, after Triforce ecb4d5cc9: Evil HD's ambient occlusion and light shafts, on the engine's colour input. The LDR prep leaves
+    // it square-root encoded; the HDR one and the scene before the bloom, linear light)
+    if (evil_hd_now() && !show_motion) evil_before_engine(cmd, s, cam, projection, dview, iw, ih, !pre && !hdr);
     // (what moves by itself: the skinned draws drawn again over the camera's motion, with their own)
     const int actors = actor_motion(cmd, cam, previous, rw, rh, dview, motion);
     if (actors) full_barrier(cmd);
