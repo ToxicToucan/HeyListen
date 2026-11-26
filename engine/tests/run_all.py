@@ -93,6 +93,7 @@ ARGS = {
     "tests/test_wb_pool_eager.py": ["--cxx", "{cxx}"],
     "tests/test_wb_guess.py": ["--cxx", "{cxx}"],
     "tests/test_wb_defer.py": ["--cxx", "{cxx}"],
+    "tests/test_evil_hd_rule.py": ["--cxx", "{cxx}"],
     "tests/test_grow_lock.py": ["--cxx", "{cxx}"],
     "tests/test_readback_ticket.py": ["--cxx", "{cxx}"],
     "tests/test_capture_claim.py": ["--cxx", "{cxx}"],

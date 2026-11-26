@@ -60,6 +60,7 @@
 #include <unistd.h>
 #endif
 #include "shaders/wb_diff_comp_spv.h"
+#include "shaders/wb_diff_span_comp_spv.h"   /* (fork, A/B only: RX_VK_WB_SPAN=1) */
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 #include "linux_pressure.h"   // (Longshot f1b17d59: the idle imports under Linux memory pressure)
 
@@ -8778,14 +8779,19 @@ struct WbdPipe {
 bool wbd_pipe_ready() {
     if (wbd_pipe.tried) return wbd_pipe.pipe != VK_NULL_HANDLE;
     wbd_pipe.tried = true;
-    // (the pass votes across a subgroup (shaders/wb_diff.comp): a GPU without votes in compute keeps the whole copies)
-    VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-    p2.pNext = &sg;
-    vkGetPhysicalDeviceProperties2(dev.physical, &p2);
-    if (!(sg.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) || !(sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
-        logf("vk: write-back diff off: the GPU has no subgroup votes in compute shaders");
-        return false;
+    // (issue 89: the pass no longer votes across a subgroup (shaders/wb_diff.comp), it writes the vectors that differ and no others)
+    // (fork, 2026-11-25, A/B only: RX_VK_WB_SPAN=1 takes the pass as it was, whole 512-byte spans, shaders/wb_diff_span_comp_spv.h)
+    const bool span = getenv("RX_VK_WB_SPAN") != nullptr;
+    if (span) {
+        VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &sg;
+        vkGetPhysicalDeviceProperties2(dev.physical, &p2);
+        if (!(sg.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) || !(sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+            logf("vk: write-back diff off: the GPU has no subgroup votes in compute shaders");
+            return false;
+        }
+        logf("vk: write-back diff: whole spans as before issue 89 (RX_VK_WB_SPAN)");
     }
     const VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -8794,8 +8800,8 @@ bool wbd_pipe_ready() {
     VkShaderModule m = VK_NULL_HANDLE;
     if (vkCreatePipelineLayout(dev.device, &li, nullptr, &wbd_pipe.layout) == VK_SUCCESS) {
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize = sizeof WB_DIFF_COMP_SPV;
-        mi.pCode = WB_DIFF_COMP_SPV;
+        mi.codeSize = span ? sizeof WB_DIFF_SPAN_COMP_SPV : sizeof WB_DIFF_COMP_SPV;
+        mi.pCode = span ? WB_DIFF_SPAN_COMP_SPV : WB_DIFF_COMP_SPV;
         IntelDriverGate gate;
         if (extern_guarded_shader_module(&mi, &m) == VK_SUCCESS) {
             VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};

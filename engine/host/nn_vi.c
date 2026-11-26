@@ -542,6 +542,9 @@ static void speed_log(int64_t now) {
 void hos_vi_native_presented(void) {
     static long long scan_n;
     scan_dt(++scan_n);
+    {   void hos_evil_hd_tick(void);   /* (fork, Triforce's Evil HD part 1: HOS_EVIL_HD=1, the foliage farther; host/evil_hd.c) */
+        hos_evil_hd_tick();
+    }
     speed_log(hos_now_ns());
     {   /* HOS_FRAME_SLEEP_MS (diagnostic): slower frames, for game speed against frame rate */
         static int ms = -1;
