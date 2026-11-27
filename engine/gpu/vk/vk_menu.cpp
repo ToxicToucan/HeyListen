@@ -2562,6 +2562,17 @@ static int env_int(const char* name) {   // (-1: unset or empty)
 int evil_hd_now() {
     static const char* const asked = getenv("HOS_EVIL_HD");
     if (asked && (asked[0] == '0' || asked[0] == '1') && !asked[1]) return asked[0] == '1';
+    // (fork, 2026-11-26, a test switch for the install gate) RX_VK_EVIL_HD_FLIP=<seconds>: the answer turns over every that many
+    // seconds from the first ask (off first, then on, ...), as the row turned in play would; every part asks here. Unset: the row
+    static const int flip = [] { const char* e = getenv("RX_VK_EVIL_HD_FLIP"); const int n = e && *e ? atoi(e) : 0; return n > 0 ? n : 0; }();
+    if (flip) {
+        static const auto t0 = std::chrono::steady_clock::now();
+        static std::atomic<int> told{-1};
+        const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
+        const int on = (int)((s / flip) & 1);
+        if (told.exchange(on) != on) logf("vk: Evil HD %s at %llds (RX_VK_EVIL_HD_FLIP=%d)", on ? "on" : "off", (long long)s, flip);
+        return on;
+    }
     return opts.evil_hd != 0;
 }
 bool fog_runs() {

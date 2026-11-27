@@ -2,7 +2,7 @@
  "schema": 1,
  "generated_by": "engine/scripts/list_switches.py",
  "scope": "C, C++ and headers under engine/ (engine/tests and vendored trees other than a64-kit excluded) and the Python the builder, the lifter and the scripts run: getenv, std::getenv, _wgetenv, the code's own env helpers and table-driven reads, and os.environ.",
- "count": 1552,
+ "count": 1553,
  "switches": [
   {
    "name": "A64_",
@@ -1634,12 +1634,12 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2592
+     "line": 2603
     }
    ],
    "default": "off (unset)",
    "values": "on or off (0, false, off, no and empty are off)",
-   "explanation": "undocumented: gpu/vk/vk_menu.cpp:2592 (in `menu_first_run_lowend()`) reads it as an on/off switch: `const lowend_rule::Apply a = lowend_rule::first_start(env_int(\"HL_LOWEND\"), lowend_marked, gpu);`. No comment in the source says what it changes.",
+   "explanation": "undocumented: gpu/vk/vk_menu.cpp:2603 (in `menu_first_run_lowend()`) reads it as an on/off switch: `const lowend_rule::Apply a = lowend_rule::first_start(env_int(\"HL_LOWEND\"), lowend_marked, gpu);`. No comment in the source says what it changes.",
    "comment": null,
    "documented_in": null,
    "source": "undocumented",
@@ -5419,7 +5419,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2716
+     "line": 2727
     }
    ],
    "default": "0 (unset)",
@@ -5650,11 +5650,11 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2724
+     "line": 2735
     },
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2732
+     "line": 2743
     },
     {
      "path": "host/nn_vi.c",
@@ -5733,11 +5733,11 @@
     },
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2724
+     "line": 2735
     },
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2732
+     "line": 2743
     },
     {
      "path": "host/nn_vi.c",
@@ -6085,7 +6085,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2819
+     "line": 2830
     },
     {
      "path": "host/display.c",
@@ -8296,7 +8296,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2632
+     "line": 2643
     }
    ],
    "default": "unset",
@@ -8317,7 +8317,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2635
+     "line": 2646
     },
     {
      "path": "host/hos_main.c",
@@ -8426,7 +8426,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2717
+     "line": 2728
     },
     {
      "path": "host/nn_applet.c",
@@ -8975,7 +8975,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2715
+     "line": 2726
     }
    ],
    "default": "0 (unset)",
@@ -19272,7 +19272,7 @@
     },
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2711
+     "line": 2722
     }
    ],
    "default": "unset",
@@ -20448,6 +20448,27 @@
    "use": null
   },
   {
+   "name": "RX_VK_EVIL_HD_FLIP",
+   "area": "renderer",
+   "group": "Rendering and GPU",
+   "audience": "developer",
+   "files": [
+    {
+     "path": "gpu/vk/vk_menu.cpp",
+     "line": 2567
+    }
+   ],
+   "default": "0",
+   "values": "a whole number",
+   "explanation": "(Fork, 2026-11-26, a test switch for the install gate) RX_VK_EVIL_HD_FLIP=<seconds>: the answer turns over every that many seconds from the first ask (off first, then on, ...), as the row turned in play would; every part asks here. Unset: the row.",
+   "comment": "(Fork, 2026-11-26, a test switch for the install gate) RX_VK_EVIL_HD_FLIP=<seconds>: the answer turns over every that many seconds from the first ask (off first, then on, ...), as the row turned in play would; every part asks here. Unset: the row.",
+   "documented_in": null,
+   "source": "comment at gpu/vk/vk_menu.cpp",
+   "documented": true,
+   "set_via": "In `hookshot_env.txt`, or in the environment.",
+   "use": null
+  },
+  {
    "name": "RX_VK_EVIL_LOG",
    "area": "logging",
    "group": "Logs and traces",
@@ -20957,16 +20978,16 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2569
+     "line": 2580
     },
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2570
+     "line": 2581
     }
    ],
    "default": "off (unset)",
    "values": "on or off (0, false, off, no and empty are off)",
-   "explanation": "undocumented: gpu/vk/vk_menu.cpp:2569 (in `fog_runs()`) reads it as an on/off switch: `const bool v = lowend_rule::fog_on(env_int(\"RX_VK_FOG\"), opts.fog);`. No comment in the source says what it changes.",
+   "explanation": "undocumented: gpu/vk/vk_menu.cpp:2580 (in `fog_runs()`) reads it as an on/off switch: `const bool v = lowend_rule::fog_on(env_int(\"RX_VK_FOG\"), opts.fog);`. No comment in the source says what it changes.",
    "comment": null,
    "documented_in": null,
    "source": "undocumented",
@@ -21338,7 +21359,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2705
+     "line": 2716
     }
    ],
    "default": "0 (unset)",
@@ -22226,7 +22247,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2707
+     "line": 2718
     }
    ],
    "default": "unset",
@@ -24229,7 +24250,7 @@
     },
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2699
+     "line": 2710
     }
    ],
    "default": "2",
@@ -24313,7 +24334,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 3039
+     "line": 3050
     }
    ],
    "default": "unset",
@@ -26960,7 +26981,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2706
+     "line": 2717
     }
    ],
    "default": "0 (unset)",
@@ -32237,7 +32258,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 3011
+     "line": 3022
     }
    ],
    "default": "unset",
@@ -32405,7 +32426,7 @@
    "files": [
     {
      "path": "gpu/vk/vk_menu.cpp",
-     "line": 2712
+     "line": 2723
     }
    ],
    "default": "0 (unset)",
