@@ -329,10 +329,21 @@ bool rbring_serves(uint64_t guest, uint64_t size) {
     return served(it->second, settle);   // (a settle set again meanwhile is above the value reached)
 }
 
+// ---- (FLICK1, HeyListen bcd875d04) the meter's 0xc0 companion: the game's own block, not a GPU result ----
+// The game's meter job invalidates that block (the ring learns the read as one of the meter's class) and then fills the whole 0xc0
+// bytes for the GPU; it never reads them. The ring answered the invalidate by writing its staged copy, the GPU's bytes of three
+// frames before, into guest memory; when the job ran past the present's hand-over (order thread), the next frame's capture took
+// those bytes as the game's parameters: the picture one frame brighter. Now such a read writes nothing and no frame waits.
+// RX_VK_RB_C0_KEEP=0: as before (the staged copy is written).
+bool rb_c0_keep() {
+    static const bool v = !getenv("RX_VK_RB_C0_KEEP") || atoi(getenv("RX_VK_RB_C0_KEEP")) != 0;
+    return v;
+}
 /// The read of a served range: the newest unapplied entry `lag` frames old into guest memory
 void rbring_apply(uint64_t gpu, uint64_t size) {
     const uint64_t guest = host->gpu_guest(gpu);
     const int64_t c = rb_frame_now();
+    if (size == 0xc0 && rb_c0_keep()) return;   // (FLICK1: the meter's 0xc0 companion is the game's own block: guest memory keeps it)
     rb_wait_staged(c, config().lag);   // (frames in flight: the replay stages a frame's entries before it shows it)
     rb_ring::Entry e;
     int cls;

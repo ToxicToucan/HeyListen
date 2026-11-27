@@ -93,6 +93,7 @@ ARGS = {
     "tests/test_msync_fast.py": ["--cxx", "{cxx}"],
     "tests/test_wb_pool_eager.py": ["--cxx", "{cxx}"],
     "tests/test_wb_guess.py": ["--cxx", "{cxx}"],
+    "tests/test_rb_c0_keep.py": [],   # (FLICK1: the meter's 0xc0 companion stays the game's)
     "tests/test_wb_defer.py": ["--cxx", "{cxx}"],
     "tests/test_evil_hd_rule.py": ["--cxx", "{cxx}"],
     "tests/test_grow_lock.py": ["--cxx", "{cxx}"],

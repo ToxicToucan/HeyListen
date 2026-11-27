@@ -2,7 +2,7 @@
  "schema": 1,
  "generated_by": "engine/scripts/list_switches.py",
  "scope": "C, C++ and headers under engine/ (engine/tests and vendored trees other than a64-kit excluded) and the Python the builder, the lifter and the scripts run: getenv, std::getenv, _wgetenv, the code's own env helpers and table-driven reads, and os.environ.",
- "count": 1553,
+ "count": 1554,
  "switches": [
   {
    "name": "A64_",
@@ -2725,11 +2725,11 @@
    "files": [
     {
      "path": "gpu/vk/vk_rbring.cpp",
-     "line": 467
+     "line": 478
     },
     {
      "path": "gpu/vk/vk_rbring.cpp",
-     "line": 469
+     "line": 480
     }
    ],
    "default": "0",
@@ -28809,6 +28809,27 @@
    "comment": "Amdgpu: an amdgpu card in /sys/class/drm. mesa_value: the user's MESA_VK_ENABLE_SUBMIT_THREAD (hos_submit_thread_user_value). switch_value: getenv(\"RX_VK_RADV_SUBMIT_THREAD\"). threads: the hardware threads online.",
    "documented_in": "development.md",
    "source": "development.md",
+   "documented": true,
+   "set_via": "In `hookshot_env.txt`, or in the environment.",
+   "use": null
+  },
+  {
+   "name": "RX_VK_RB_C0_KEEP",
+   "area": "renderer",
+   "group": "Rendering and GPU",
+   "audience": "developer",
+   "files": [
+    {
+     "path": "gpu/vk/vk_rbring.cpp",
+     "line": 339
+    }
+   ],
+   "default": "on (unless set to 0, false, off or no)",
+   "values": "on or off (0, false, off, no and empty are off); the description names `0`",
+   "explanation": "(FLICK1, HeyListen bcd875d04) the meter's 0xc0 companion: the game's own block, not a GPU result ---- The game's meter job invalidates that block (the ring learns the read as one of the meter's class) and then fills the whole 0xc0 bytes for the GPU; it never reads them. The ring answered the invalidate by writing its staged copy, the GPU's bytes of three frames before, into guest memory; when the job ran past the present's hand-over (order thread), the next frame's capture took those bytes as the game's parameters: the picture one frame brighter. Now such a read writes nothing and no frame waits. RX_VK_RB_C0_KEEP=0: as before (the staged copy is written).",
+   "comment": "(FLICK1, HeyListen bcd875d04) the meter's 0xc0 companion: the game's own block, not a GPU result ---- The game's meter job invalidates that block (the ring learns the read as one of the meter's class) and then fills the whole 0xc0 bytes for the GPU; it never reads them. The ring answered the invalidate by writing its staged copy, the GPU's bytes of three frames before, into guest memory; when the job ran past the present's hand-over (order thread), the next frame's capture took those bytes as the game's parameters: the picture one frame brighter. Now such a read writes nothing and no frame waits. RX_VK_RB_C0_KEEP=0: as before (the staged copy is written).",
+   "documented_in": null,
+   "source": "comment at gpu/vk/vk_rbring.cpp",
    "documented": true,
    "set_via": "In `hookshot_env.txt`, or in the environment.",
    "use": null

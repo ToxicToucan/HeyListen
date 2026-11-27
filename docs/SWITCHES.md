@@ -10,7 +10,7 @@ python -I engine/scripts/list_switches.py
 
 and commit both files. A test (`engine/tests/test_switches_documented.py`) fails when a switch read in the source is missing here or the data file is out of date.
 
-1553 switches: 56 players may be told to use, 393 diagnostic, 1104 developer-only; 1328 have a real explanation and 225 are marked `undocumented`.
+1554 switches: 56 players may be told to use, 393 diagnostic, 1105 developer-only; 1329 have a real explanation and 225 are marked `undocumented`.
 
 ## How to set a switch
 
@@ -64,7 +64,7 @@ The entries below say what each one does, its values and default, and when it is
 
 | Area | Switches | Player | Diagnostic | Developer |
 |---|---:|---:|---:|---:|
-| [Renderer](#renderer-upscaling-frame-generation-hdr-v-sync-and-presentation) | 504 | 23 | 14 | 467 |
+| [Renderer](#renderer-upscaling-frame-generation-hdr-v-sync-and-presentation) | 505 | 23 | 14 | 468 |
 | [Shaders and pipelines](#shaders-and-pipelines) | 128 | 6 | 0 | 122 |
 | [Memory and textures](#memory-and-textures) | 217 | 10 | 0 | 207 |
 | [Audio](#audio) | 15 | 5 | 10 | 0 |
@@ -77,7 +77,7 @@ The entries below say what each one does, its values and default, and when it is
 
 ## Renderer: upscaling, frame generation, HDR, V-Sync and presentation
 
-504 switches of the renderer: the upscaler, frame generation, HDR, V-Sync and what reaches the screen.
+505 switches of the renderer: the upscaler, frame generation, HDR, V-Sync and what reaches the screen.
 
 ### Upscaling (DLSS, FSR, TAAU)
 
@@ -4106,6 +4106,16 @@ The log says which rule decided after its first line, `env: Mesa's submit thread
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
 **Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:657` and 1 more place.
+
+#### `RX_VK_RB_C0_KEEP` - developer
+
+(FLICK1, HeyListen bcd875d04) the meter's 0xc0 companion: the game's own block, not a GPU result ---- The game's meter job invalidates that block (the ring learns the read as one of the meter's class) and then fills the whole 0xc0 bytes for the GPU; it never reads them. The ring answered the invalidate by writing its staged copy, the GPU's bytes of three frames before, into guest memory; when the job ran past the present's hand-over (order thread), the next frame's capture took those bytes as the game's parameters: the picture one frame brighter. Now such a read writes nothing and no frame waits. RX_VK_RB_C0_KEEP=0: as before (the staged copy is written).
+
+**Values:** on or off (0, false, off, no and empty are off); the description names `0`. **Default:** on (unless set to 0, false, off or no).
+
+**When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
+
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `gpu/vk/vk_rbring.cpp:339`.
 
 #### `RX_VK_RB_PROF` - developer
 
@@ -9849,7 +9859,7 @@ HL_RB_LAG_CHECK=1: the old path runs and the ring is compared with what it read 
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `gpu/vk/vk_rbring.cpp:467` and 1 more place.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `gpu/vk/vk_rbring.cpp:478` and 1 more place.
 
 #### `HL_REGION_KEEP` - developer
 
