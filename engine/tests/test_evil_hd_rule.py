@@ -3,7 +3,9 @@ compiled alone (no game), and host/evil_hd.c / host/nn_vi.c read for the wiring.
 
 - Off unless HOS_EVIL_HD=1 (no row in this fork): the factor is 1 and the game's eight distances stay exactly as they are.
 - HOS_EVIL_HD_DIST: 1 to 4, anything else the default 4.
-- At 4x the ornaments stop at 75 m and the shoot leaves at 70 m (Triforce: farther, they flicker); the others take the whole factor.
+- At 4x the ornaments stop at 75 m and the shoot leaves at 70 m (Triforce: farther, they flicker), and (Triforce v0.8.4) the
+  undergrowth at 80 and 120 m (it popped above 2x); the others take the whole factor.
+- Written bytes are recognised by the low trees' distance (no cap), so a capped write is still known.
 - Bytes that are not the game's (another version) are not known and are left alone.
 
     python -I -B tests/test_evil_hd_rule.py [--cxx g++]
@@ -34,13 +36,16 @@ int main() {
     for (int i = 0; i < EVIL_HD_FOLIAGE_COUNT; i++) CHECK(out[i] == evil_hd_foliage_game[i]);
     CHECK(evil_hd_foliage_known(out));
     evil_hd_foliage(4.0f, out);
-    const float want4[EVIL_HD_FOLIAGE_COUNT] = {160, 240, 75, 70, 160, 540, 40, 180};
+    const float want4[EVIL_HD_FOLIAGE_COUNT] = {80, 120, 75, 70, 160, 540, 40, 180};
     for (int i = 0; i < EVIL_HD_FOLIAGE_COUNT; i++) CHECK(std::fabs(out[i] - want4[i]) < 1e-3f);
     CHECK(evil_hd_foliage_known(out));
+    evil_hd_foliage(1.5f, out);
+    CHECK(out[0] == 60.0f && out[1] == 90.0f && evil_hd_foliage_known(out));
+    for (float f = 1.0f; f <= 4.0f; f += 0.25f) { evil_hd_foliage(f, out); CHECK(evil_hd_foliage_known(out)); }
     float other[EVIL_HD_FOLIAGE_COUNT] = {40, 60, 35, 30, 40, 136, 10, 45};
     CHECK(!evil_hd_foliage_known(other));
     CHECK(EVIL_HD_FOLIAGE_DEFAULTS == 0x83f0fd38ULL);
-    std::printf("PASS: Evil HD part 1's rule: off by default, 1..4, the two caps, unknown bytes left alone\n");
+    std::printf("PASS: Evil HD part 1's rule: off by default, 1..4, the caps (v0.8.4), unknown bytes left alone\n");
 }
 '''
 
