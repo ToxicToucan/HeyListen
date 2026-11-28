@@ -1198,13 +1198,14 @@ static int oot_gamedata_queue_bool(Ctx *c, uint32_t hash, int value) {
    it when Link becomes adult; only the arrival from the Market's main gate onto the field clears it. So the lock belongs to
    the Temple (inside the Market's maps), the ruined Market and the Chamber of Sages: a save anywhere else that still holds it
    (reached by a warp, a teleport, or saved in the field with it set) cannot leave night. Clear it there with the game's own
-   setter, once, and say so; never while an event is running (the field's arrival clears it itself). HOS_OOT_FIRST_NIGHT_FIX=0
-   turns the repair off for a run. 1 when it cleared the flag. */
+   setter, once, and say so; never while an event is running (the field's arrival clears it itself). OFF BY DEFAULT in the fork
+   (2026-11-28: it writes a story flag to the real save and is not tested in game yet); HOS_OOT_FIRST_NIGHT_FIX=1 turns it on.
+   1 when it cleared the flag. */
 static int oot_first_night_fix(Ctx *c, const char *map) {
     static int on = -1;
     if (on < 0) {
-        const char *v = getenv("HOS_OOT_FIRST_NIGHT_FIX");
-        on = !(v && v[0] == '0' && !v[1]);
+        const char *v = getenv("HOS_OOT_FIRST_NIGHT_FIX");   /* (fork: off unless =1, the owner's yes first: it writes the save) */
+        on = v && v[0] == '1' && !v[1];
     }
     if (!on || !map[0]) return 0;
     const uint64_t events = oot_singleton(c, OOT_EVENTMGR_SLOT);
