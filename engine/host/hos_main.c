@@ -796,6 +796,7 @@ static int oot_item_count(Ctx *c, const char *name);
 
 static int oot_gamedata_bool(Ctx *c, uint32_t hash, int *value);
 static int oot_gamedata_string(Ctx *c, uint32_t hash, char *buf, size_t size);
+static int oot_first_night_fix(Ctx *c, const char *map);
 static void oot_inventory_refresh(Ctx *c, int64_t now) {
     void rx_option_set(int id, int value);
     static int64_t next;
@@ -816,6 +817,7 @@ static void oot_inventory_refresh(Ctx *c, int64_t now) {
                 snprintf(map_now, sizeof map_now, "%s", line);
                 ReleaseSRWLockExclusive(&map_lock);
             }
+            oot_first_night_fix(c, map);   /* (fork: Longshot #1064, #2636) */
         }
         {   /* (heylisten) whether the game is loading a map, for the performance summary's hitch rows (an area change):
                Sequence_IsLoadingBanc, pushed to the renderer when it changes, as the inventory counts are
@@ -1174,6 +1176,52 @@ static int oot_gamedata_set_bool(Ctx *c, uint32_t hash, int value) {
         return 1;
     }
     return 0;
+}
+
+/* (fork, 2026-11-28, after Longshot's oot_first_night_fix: #1064 and PirateKingIsh's #2636 / 2e02c0d66, GPL-3.0) The game's
+   Bool setter, f_806a2b20 (GameDataMgr, value, hash): it queues the live value and the copy the next save writes (a write of
+   the live byte alone, oot_gamedata_set_bool, lasts until the next load). 1 when it was called. */
+static int oot_gamedata_queue_bool(Ctx *c, uint32_t hash, int value) {
+    const uint64_t mgr = oot_singleton(c, OOT_GAMEDATA_SLOT);
+    A64Fn set = a64_lookup(0x806a2b20ULL);
+    if (!mgr || !set) return 0;
+    const Ctx saved = *c;
+    c->x[31] = (c->x[31] - 0x40) & ~0xfULL;
+    c->x[0] = mgr, c->x[1] = value != 0, c->x[2] = hash;
+    set(c);
+    *c = saved;
+    return 1;
+}
+
+/* The first adult night's time lock: f_8347c020 holds the clock (at 20:00 on the reports) while quest Meet_DekuTree
+   (0x4dbca27f) is not Ready and the saved Bool HrlField_HasEnteredFirstTime_Adult (0x8592aa82) is 1. The Temple of Time sets
+   it when Link becomes adult; only the arrival from the Market's main gate onto the field clears it. So the lock belongs to
+   the Temple (inside the Market's maps), the ruined Market and the Chamber of Sages: a save anywhere else that still holds it
+   (reached by a warp, a teleport, or saved in the field with it set) cannot leave night. Clear it there with the game's own
+   setter, once, and say so; never while an event is running (the field's arrival clears it itself). HOS_OOT_FIRST_NIGHT_FIX=0
+   turns the repair off for a run. 1 when it cleared the flag. */
+static int oot_first_night_fix(Ctx *c, const char *map) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("HOS_OOT_FIRST_NIGHT_FIX");
+        on = !(v && v[0] == '0' && !v[1]);
+    }
+    if (!on || !map[0]) return 0;
+    const uint64_t events = oot_singleton(c, OOT_EVENTMGR_SLOT);
+    if (events && recomp_load64(c, events + 104)) return 0;   /* (an event is playing) */
+    if (!strncmp(map, "Market", 6) || !strncmp(map, "SageRoom", 8)) {   /* (the lock's own maps, Link adult or age unknown) */
+        int child = 0;   /* (Sequence_IsChildhood) */
+        if (!oot_gamedata_bool(c, 0xcea220d3u, &child) || !child) return 0;
+    }
+    int set = 0;
+    if (!oot_gamedata_bool(c, 0x8592aa82u, &set) || !set) return 0;
+    if (!oot_gamedata_queue_bool(c, 0x8592aa82u, 0)) {
+        static int said;
+        if (!said) said = 1, hos_log("oot: the first adult night's time lock is set in %s, but the game's Bool setter was not found: left", map);
+        return 0;
+    }
+    hos_log("oot: cleared the first adult night's time lock (the save was in %s, away from the Temple and the ruined Market)", map);
+    return 1;
 }
 
 /* Age toggle: flips Sequence_IsChildhood (what the Temple of Time event sets) and reloads the current map, or the

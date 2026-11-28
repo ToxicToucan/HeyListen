@@ -376,7 +376,8 @@ WHERE = {"dynamic resolution branch": " (the branch at 0x8082640c, label %s)" % 
          "mouse camera": " (the mouse camera)", "voice option check": " (the Voice Language option)",
          "scene format": " (the scene buffer's format, found by name)",
          "sprint link": " (f_804caa80, Link's movement update, at 0x804ce798)",
-         "sprint stance": " (f_80c225d0, Link's stance and camera update, at 0x80c27f3c)"}
+         "sprint stance": " (f_80c225d0, Link's stance and camera update, at 0x80c27f3c)",
+         "box light reset": " (f_831eaa90, the box manager's acquire, at 0x831eab10)"}
 
 
 # Sprint with L3 (host/oot_sprint.c): the flags' loads. f_804caa80 loads Link's input flags into x10 at 0x804ce798 (Link in x19);
@@ -425,6 +426,36 @@ def patch_sprint_stance(source):
     return _sprint_hook(source, SPRINT_STANCE_HEAD, SPRINT_STANCE_AT, SPRINT_STANCE_CALL)
 
 
+# A reused box light starts neutral (host/oot_box_light.c; Longshot #2666, PirateKingIsh): the box manager's acquire,
+# f_831eaa90, calls the light's virtual acquire callback at 0x831eab0c (return 0x831eab10), both locks held, x20 the new light.
+# The call goes right after that callback's block, in either form the lift writes (locals or c->x).
+BOX_LIGHT_HEAD = "void f_831eaa90(Ctx *__restrict A64_NOESC c) {\n"
+BOX_LIGHT_AT = r"(?P<site>\{\s*uint64_t _t = [^;]+;\s*(?:x30_|c->x\[30\])\s*=\s*0x831eab10ULL;[^{}]*A64_ICALL\(c,\s*_t\);[^{}]*\})"
+BOX_LIGHT_DECL = "extern void hos_box_light_acquired(Ctx *c, uint64_t box);\n"
+
+
+def patch_box_light(source):
+    """f_831eaa90 calls hos_box_light_acquired(c, x20) right after the box light's acquire callback (0x831eab10): (source, found)"""
+    start = source.find(BOX_LIGHT_HEAD)
+    if start < 0:
+        return source, 0
+    end = source.find("\nvoid f_", start + len(BOX_LIGHT_HEAD))
+    end = end if end >= 0 else len(source)
+    body = source[start:end]
+    if "hos_box_light_acquired(" in body:
+        return source, 1
+    matches = list(re.finditer(BOX_LIGHT_AT, body))
+    if len(matches) != 1:
+        return source, 0
+    x20 = "x20_" if re.search(r"\bx20_\b", body) else "c->x[20]"
+    call = " hos_box_light_acquired(c, %s);   /* (nx2/oot_patches.py: a reused box light starts neutral) */" % x20
+    at = matches[0].end("site")
+    source = source[:start] + body[:at] + call + body[at:] + source[end:]
+    if BOX_LIGHT_DECL not in source:
+        source = source.replace('#include "a64.h"\n', '#include "a64.h"\n' + BOX_LIGHT_DECL, 1)
+    return source, 1
+
+
 def searched(gen):
     """The files a patch looked in, for a message: how many, which first and last, and how many of them are parts"""
     names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(gen, "code_*.c")))
@@ -456,6 +487,7 @@ def apply(gen, *, protect_hearts=False, required=False):
         done["scene format"] = 0
         done["sprint link"] = 0
         done["sprint stance"] = 0
+        done["box light reset"] = 0
     for path in sorted(glob.glob(os.path.join(gen, "code_*.c"))):
         with open(path, encoding="utf-8", newline="") as f:
             s = f.read()
@@ -528,6 +560,11 @@ def apply(gen, *, protect_hearts=False, required=False):
                 if sprint != out:
                     print("oot_patches: Sprint with L3's %s site in %s" % (what.split()[1], os.path.basename(path)))
                 out = sprint
+            box, n = patch_box_light(out)
+            done["box light reset"] += n
+            if box != out:
+                print("oot_patches: a reused box light starts neutral in", os.path.basename(path))
+            out = box
         if out != s:
             whole_write.write_whole(path, out, newline="")
     for what, n in done.items():
