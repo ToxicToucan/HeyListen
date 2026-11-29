@@ -1156,7 +1156,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 1996
+     "line": 2021
     }
    ],
    "default": "unset",
@@ -1177,7 +1177,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 1495
+     "line": 1520
     }
    ],
    "default": "unset",
@@ -1198,7 +1198,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 1460
+     "line": 1485
     }
    ],
    "default": "off (unset)",
@@ -2482,7 +2482,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 1626
+     "line": 1651
     }
    ],
    "default": "unset",
@@ -2503,7 +2503,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2349
+     "line": 2374
     }
    ],
    "default": "unset",
@@ -4268,7 +4268,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2087
+     "line": 2112
     }
    ],
    "default": "unset",
@@ -4739,7 +4739,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2415
+     "line": 2440
     }
    ],
    "default": "unset",
@@ -5398,7 +5398,7 @@
     },
     {
      "path": "host/hos_main.c",
-     "line": 2240
+     "line": 2265
     }
    ],
    "default": "off (unset)",
@@ -5545,7 +5545,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2439
+     "line": 2464
     }
    ],
    "default": "unset",
@@ -6361,15 +6361,15 @@
     },
     {
      "path": "host/hos_main.c",
-     "line": 2125
+     "line": 2150
     },
     {
      "path": "host/hos_main.c",
-     "line": 2163
+     "line": 2188
     },
     {
      "path": "host/hos_main.c",
-     "line": 2196
+     "line": 2221
     },
     {
      "path": "host/mkw_glue.c",
@@ -8384,7 +8384,7 @@
     },
     {
      "path": "host/hos_main.c",
-     "line": 2232
+     "line": 2257
     }
    ],
    "default": "unset",
@@ -9147,7 +9147,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2248
+     "line": 2273
     }
    ],
    "default": "unset",
@@ -9214,7 +9214,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2159
+     "line": 2184
     }
    ],
    "default": "unset",
@@ -9394,7 +9394,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2438
+     "line": 2463
     }
    ],
    "default": "off (unset)",
@@ -9993,7 +9993,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2369
+     "line": 2394
     }
    ],
    "default": "off (unset)",
