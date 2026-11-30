@@ -2,7 +2,7 @@
  "schema": 1,
  "generated_by": "engine/scripts/list_switches.py",
  "scope": "C, C++ and headers under engine/ (engine/tests and vendored trees other than a64-kit excluded) and the Python the builder, the lifter and the scripts run: getenv, std::getenv, _wgetenv, the code's own env helpers and table-driven reads, and os.environ.",
- "count": 1679,
+ "count": 1682,
  "switches": [
   {
    "name": "A64_",
@@ -1802,7 +1802,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2116
+     "line": 2129
     }
    ],
    "default": "unset",
@@ -3472,7 +3472,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2470
+     "line": 2483
     }
    ],
    "default": "unset",
@@ -4698,7 +4698,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 779
+     "line": 780
     }
    ],
    "default": "off (unset)",
@@ -5367,7 +5367,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2207
+     "line": 2220
     }
    ],
    "default": "unset",
@@ -5842,7 +5842,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2536
+     "line": 2549
     }
    ],
    "default": "unset",
@@ -6505,7 +6505,7 @@
     },
     {
      "path": "host/hos_main.c",
-     "line": 2361
+     "line": 2374
     }
    ],
    "default": "off (unset)",
@@ -6652,7 +6652,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2560
+     "line": 2573
     }
    ],
    "default": "unset",
@@ -7493,15 +7493,15 @@
     },
     {
      "path": "host/hos_main.c",
-     "line": 2245
+     "line": 2258
     },
     {
      "path": "host/hos_main.c",
-     "line": 2283
+     "line": 2296
     },
     {
      "path": "host/hos_main.c",
-     "line": 2316
+     "line": 2329
     },
     {
      "path": "host/mkw_glue.c",
@@ -7717,11 +7717,11 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 947
+     "line": 948
     },
     {
      "path": "host/nn_hid.c",
-     "line": 1125
+     "line": 1139
     }
    ],
    "default": "unset",
@@ -7735,6 +7735,27 @@
    "use": null
   },
   {
+   "name": "HOS_INPUT_CLOCK",
+   "area": "input",
+   "group": "Scripted and background input",
+   "audience": "diagnostic",
+   "files": [
+    {
+     "path": "host/hl_input_movie.c",
+     "line": 125
+    }
+   ],
+   "default": "unset",
+   "values": "text",
+   "explanation": "A replay finds its pad by that game time, so a recording made at 60 replays frame for frame at 60, and at another cap gives each input at the same game time (Link's route then drifts a little, as the game's own steps differ: the marks say how much). HOS_INPUT_CLOCK=frame: by frame count instead. File: JSON lines, Longshot's ls-input-recording/1, with \"t\" (game seconds since the start) added to each line: {\"format\":\"ls-input-recording/1\",\"fps\":60,...} {\"f\":F,\"t\":T,\"cmd\":\"pad\",\"frames\":N,\"bits\":\"0x...\",\"lx\":0,\"ly\":32767,\"rx\":0,\"ry\":0[,\"fl\":\"0x...\",\"fc\":\"0x...\",\"fh\":H]} {\"f\":F,\"t\":T,\"cmd\":\"mark\",\"pos\":[x,y,z]} A run is written when the pad changes, or every 600 frames: a run cut short (the game closed by force) loses 10 s at most.",
+   "comment": "A replay finds its pad by that game time, so a recording made at 60 replays frame for frame at 60, and at another cap gives each input at the same game time (Link's route then drifts a little, as the game's own steps differ: the marks say how much). HOS_INPUT_CLOCK=frame: by frame count instead. File: JSON lines, Longshot's ls-input-recording/1, with \"t\" (game seconds since the start) added to each line: {\"format\":\"ls-input-recording/1\",\"fps\":60,...} {\"f\":F,\"t\":T,\"cmd\":\"pad\",\"frames\":N,\"bits\":\"0x...\",\"lx\":0,\"ly\":32767,\"rx\":0,\"ry\":0[,\"fl\":\"0x...\",\"fc\":\"0x...\",\"fh\":H]} {\"f\":F,\"t\":T,\"cmd\":\"mark\",\"pos\":[x,y,z]} A run is written when the pad changes, or every 600 frames: a run cut short (the game closed by force) loses 10 s at most.",
+   "documented_in": null,
+   "source": "comment at host/hl_input_movie.c",
+   "documented": true,
+   "set_via": "In `hookshot_env.txt`, or in the environment.",
+   "use": null
+  },
+  {
    "name": "HOS_INPUT_EXCLUSIVE",
    "area": "input",
    "group": "Scripted and background input",
@@ -7742,7 +7763,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 933
+     "line": 934
     }
    ],
    "default": "off (unset)",
@@ -7763,7 +7784,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 280
+     "line": 281
     }
    ],
    "default": "unset",
@@ -7784,7 +7805,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 283
+     "line": 284
     }
    ],
    "default": "unset",
@@ -7805,7 +7826,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 297
+     "line": 298
     }
    ],
    "default": "unset",
@@ -7819,6 +7840,48 @@
    "use": null
   },
   {
+   "name": "HOS_INPUT_PLAY",
+   "area": "input",
+   "group": "Scripted and background input",
+   "audience": "diagnostic",
+   "files": [
+    {
+     "path": "host/hl_input_movie.c",
+     "line": 125
+    }
+   ],
+   "default": "unset",
+   "values": "text",
+   "explanation": "HOS_INPUT_RECORD=<file>: records, from the first controller read after play begins (host/hos_main.c hos_oot_play_ns), each game frame's pad (host/nn_hid.c npad_states: the button word and sticks the game is given, after the script, the pads, the keys, the mouse as a stick and the filters; the free camera's, first person's and flight's inputs too) as runs of frames, and Link's position every quarter second of game time. HOS_INPUT_PLAY=<file>: from the same point, every controller read is the recording's alone (the player's devices and the script count no more), and Link's position is compared with the recording's marks: the log says where the game first went its own way (10 cm apart), every 10 s how far apart, and the largest at the end of the recording. Recording and playing both: the play wins (the file played is never written).",
+   "comment": "HOS_INPUT_RECORD=<file>: records, from the first controller read after play begins (host/hos_main.c hos_oot_play_ns), each game frame's pad (host/nn_hid.c npad_states: the button word and sticks the game is given, after the script, the pads, the keys, the mouse as a stick and the filters; the free camera's, first person's and flight's inputs too) as runs of frames, and Link's position every quarter second of game time. HOS_INPUT_PLAY=<file>: from the same point, every controller read is the recording's alone (the player's devices and the script count no more), and Link's position is compared with the recording's marks: the log says where the game first went its own way (10 cm apart), every 10 s how far apart, and the largest at the end of the recording. Recording and playing both: the play wins (the file played is never written).",
+   "documented_in": null,
+   "source": "comment at host/hl_input_movie.c",
+   "documented": true,
+   "set_via": "In `hookshot_env.txt`, or in the environment.",
+   "use": null
+  },
+  {
+   "name": "HOS_INPUT_RECORD",
+   "area": "input",
+   "group": "Controllers and motion",
+   "audience": "diagnostic",
+   "files": [
+    {
+     "path": "host/hl_input_movie.c",
+     "line": 125
+    }
+   ],
+   "default": "unset",
+   "values": "text",
+   "explanation": "So a recording for a replay is made with the pad or the keys (or a script), the Mouse camera not on Native, and no cheats used. HOS_INPUT_RECORD=<file>: records, from the first controller read after play begins (host/hos_main.c hos_oot_play_ns), each game frame's pad (host/nn_hid.c npad_states: the button word and sticks the game is given, after the script, the pads, the keys, the mouse as a stick and the filters; the free camera's, first person's and flight's inputs too) as runs of frames, and Link's position every quarter second of game time. HOS_INPUT_PLAY=<file>: from the same point, every controller read is the recording's alone (the player's devices and the script count no more), and Link's position is compared with the recording's marks: the log says where the game first went its own way (10 cm apart), every 10 s how far apart, and the largest at the end of the recording.",
+   "comment": "So a recording for a replay is made with the pad or the keys (or a script), the Mouse camera not on Native, and no cheats used. HOS_INPUT_RECORD=<file>: records, from the first controller read after play begins (host/hos_main.c hos_oot_play_ns), each game frame's pad (host/nn_hid.c npad_states: the button word and sticks the game is given, after the script, the pads, the keys, the mouse as a stick and the filters; the free camera's, first person's and flight's inputs too) as runs of frames, and Link's position every quarter second of game time. HOS_INPUT_PLAY=<file>: from the same point, every controller read is the recording's alone (the player's devices and the script count no more), and Link's position is compared with the recording's marks: the log says where the game first went its own way (10 cm apart), every 10 s how far apart, and the largest at the end of the recording.",
+   "documented_in": null,
+   "source": "comment at host/hl_input_movie.c",
+   "documented": true,
+   "set_via": "In `hookshot_env.txt`, or in the environment.",
+   "use": null
+  },
+  {
    "name": "HOS_INPUT_SCRIPT",
    "area": "input",
    "group": "Scripted and background input",
@@ -7826,7 +7889,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 287
+     "line": 288
     }
    ],
    "default": "unset",
@@ -7847,7 +7910,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 941
+     "line": 942
     }
    ],
    "default": "off (unset)",
@@ -7872,7 +7935,7 @@
     },
     {
      "path": "host/nn_hid.c",
-     "line": 923
+     "line": 924
     }
    ],
    "default": "off (unset)",
@@ -8555,7 +8618,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 134
+     "line": 135
     }
    ],
    "default": "unset",
@@ -8580,7 +8643,7 @@
     },
     {
      "path": "host/nn_hid.c",
-     "line": 154
+     "line": 155
     }
    ],
    "default": "off (unset)",
@@ -8601,7 +8664,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 135
+     "line": 136
     }
    ],
    "default": "unset",
@@ -8626,7 +8689,7 @@
     },
     {
      "path": "host/nn_hid.c",
-     "line": 961
+     "line": 962
     }
    ],
    "default": "unset",
@@ -8647,11 +8710,11 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 80
+     "line": 81
     },
     {
      "path": "host/nn_hid.c",
-     "line": 165
+     "line": 166
     }
    ],
    "default": "off (unset)",
@@ -9595,7 +9658,7 @@
     },
     {
      "path": "host/hos_main.c",
-     "line": 2353
+     "line": 2366
     }
    ],
    "default": "unset",
@@ -10379,7 +10442,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2369
+     "line": 2382
     }
    ],
    "default": "unset",
@@ -10446,7 +10509,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2279
+     "line": 2292
     }
    ],
    "default": "unset",
@@ -10626,7 +10689,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2559
+     "line": 2572
     }
    ],
    "default": "off (unset)",
@@ -11246,7 +11309,7 @@
    "files": [
     {
      "path": "host/hos_main.c",
-     "line": 2490
+     "line": 2503
     }
    ],
    "default": "off (unset)",
@@ -12013,7 +12076,7 @@
    "files": [
     {
      "path": "host/nn_hid.c",
-     "line": 732
+     "line": 733
     }
    ],
    "default": "1",

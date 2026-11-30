@@ -10,7 +10,7 @@ python -I engine/scripts/list_switches.py
 
 and commit both files. A test (`engine/tests/test_switches_documented.py`) fails when a switch read in the source is missing here or the data file is out of date.
 
-1679 switches: 56 players may be told to use, 414 diagnostic, 1209 developer-only; 1453 have a real explanation and 226 are marked `undocumented`.
+1682 switches: 56 players may be told to use, 417 diagnostic, 1209 developer-only; 1456 have a real explanation and 226 are marked `undocumented`.
 
 ## How to set a switch
 
@@ -68,7 +68,7 @@ The entries below say what each one does, its values and default, and when it is
 | [Shaders and pipelines](#shaders-and-pipelines) | 130 | 6 | 0 | 124 |
 | [Memory and textures](#memory-and-textures) | 233 | 10 | 0 | 223 |
 | [Audio](#audio) | 15 | 5 | 10 | 0 |
-| [Input and controllers](#input-and-controllers) | 14 | 1 | 13 | 0 |
+| [Input and controllers](#input-and-controllers) | 17 | 1 | 16 | 0 |
 | [Native engine (`HL_*`)](#native-engine-hl_) | 162 | 1 | 44 | 117 |
 | [Host and OS (`HOS_*` and the system's variables)](#host-and-os-hos_-and-the-systems-variables) | 152 | 10 | 0 | 142 |
 | [Telemetry and crash reports](#telemetry-and-crash-reports) | 12 | 0 | 12 | 0 |
@@ -573,7 +573,7 @@ Over the options file: the output resolution (0 2048x1152, 1 2560x1440, 2 3840x2
 
 **When a player would use it:** An ultrawide monitor: `HOS_ASPECT=2.3889` gives the wider 21:9 picture for one run.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2536`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2549`.
 
 #### `HOS_DPI_UNAWARE` - player
 
@@ -593,7 +593,7 @@ undocumented: host/display.c:113 (in `dpi_aware_thread()`) reads it as an on/off
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2560`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2573`.
 
 #### `HOS_FS_OVERLAY` - developer
 
@@ -9289,7 +9289,19 @@ S16LE F32LE (both's numbers).
 
 ## Input and controllers
 
-14 switches of the controllers, the mouse and scripted input.
+17 switches of the controllers, the mouse and scripted input.
+
+### Controllers and motion
+
+#### `HOS_INPUT_RECORD` - diagnostic
+
+So a recording for a replay is made with the pad or the keys (or a script), the Mouse camera not on Native, and no cheats used. HOS_INPUT_RECORD=<file>: records, from the first controller read after play begins (host/hos_main.c hos_oot_play_ns), each game frame's pad (host/nn_hid.c npad_states: the button word and sticks the game is given, after the script, the pads, the keys, the mouse as a stick and the filters; the free camera's, first person's and flight's inputs too) as runs of frames, and Link's position every quarter second of game time. HOS_INPUT_PLAY=<file>: from the same point, every controller read is the recording's alone (the player's devices and the script count no more), and Link's position is compared with the recording's marks: the log says where the game first went its own way (10 cm apart), every 10 s how far apart, and the largest at the end of the recording.
+
+**Values:** text. **Default:** unset.
+
+**When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
+
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hl_input_movie.c:125`.
 
 ### Keyboard and mouse
 
@@ -9301,7 +9313,7 @@ MacNativeGames' decay (18%, at least 6%) suits a trackpad: with a mouse the came
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:134`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:135`.
 
 #### `HOS_MOUSE_INVERT_Y` - diagnostic
 
@@ -9321,7 +9333,7 @@ MacNativeGames' decay (18%, at least 6%) suits a trackpad: with a mouse the came
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:135`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:136`.
 
 #### `HOS_MOUSE_NATIVE` - diagnostic
 
@@ -9341,7 +9353,7 @@ The Insert menu keeps the sensitivity (its Mouse sensitivity row, option 7, in p
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:80` and 1 more place.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:81` and 1 more place.
 
 ### Scripted and background input
 
@@ -9353,7 +9365,17 @@ As above; the last lets every device count while the window is behind another on
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:947` and 1 more place.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:948` and 1 more place.
+
+#### `HOS_INPUT_CLOCK` - diagnostic
+
+A replay finds its pad by that game time, so a recording made at 60 replays frame for frame at 60, and at another cap gives each input at the same game time (Link's route then drifts a little, as the game's own steps differ: the marks say how much). HOS_INPUT_CLOCK=frame: by frame count instead. File: JSON lines, Longshot's ls-input-recording/1, with "t" (game seconds since the start) added to each line: {"format":"ls-input-recording/1","fps":60,...} {"f":F,"t":T,"cmd":"pad","frames":N,"bits":"0x...","lx":0,"ly":32767,"rx":0,"ry":0[,"fl":"0x...","fc":"0x...","fh":H]} {"f":F,"t":T,"cmd":"mark","pos":[x,y,z]} A run is written when the pad changes, or every 600 frames: a run cut short (the game closed by force) loses 10 s at most.
+
+**Values:** text. **Default:** unset.
+
+**When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
+
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hl_input_movie.c:125`.
 
 #### `HOS_INPUT_EXCLUSIVE` - diagnostic
 
@@ -9363,7 +9385,7 @@ As above; the last lets every device count while the window is behind another on
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:933`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:934`.
 
 #### `HOS_INPUT_FRAME_CLOCK` - diagnostic
 
@@ -9373,7 +9395,7 @@ The script's time runs at 60 game frames a second instead of the wall clock.
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:280`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:281`.
 
 #### `HOS_INPUT_FROM_PLAY` - diagnostic
 
@@ -9383,7 +9405,7 @@ The script's times count from the moment play begins (the `play: began` line of 
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:283`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:284`.
 
 #### `HOS_INPUT_LIVE` - diagnostic
 
@@ -9393,7 +9415,17 @@ A file the test appends lines of presses to, read every 30 ms; each line's times
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:297`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:298`.
+
+#### `HOS_INPUT_PLAY` - diagnostic
+
+HOS_INPUT_RECORD=<file>: records, from the first controller read after play begins (host/hos_main.c hos_oot_play_ns), each game frame's pad (host/nn_hid.c npad_states: the button word and sticks the game is given, after the script, the pads, the keys, the mouse as a stick and the filters; the free camera's, first person's and flight's inputs too) as runs of frames, and Link's position every quarter second of game time. HOS_INPUT_PLAY=<file>: from the same point, every controller read is the recording's alone (the player's devices and the script count no more), and Link's position is compared with the recording's marks: the log says where the game first went its own way (10 cm apart), every 10 s how far apart, and the largest at the end of the recording. Recording and playing both: the play wins (the file played is never written).
+
+**Values:** text. **Default:** unset.
+
+**When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
+
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hl_input_movie.c:125`.
 
 #### `HOS_INPUT_SCRIPT` - diagnostic
 
@@ -9403,7 +9435,7 @@ Presses timed from the game's first controller read.
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:287`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:288`.
 
 #### `HOS_INPUT_SCRIPT_BACKGROUND` - diagnostic
 
@@ -9413,7 +9445,7 @@ As above; the last lets every device count while the window is behind another on
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:941`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:942`.
 
 #### `HOS_INPUT_SCRIPT_ONLY` - diagnostic
 
@@ -10359,7 +10391,7 @@ HL_EXPO_GPU=1: the exposure meter's sums come to the game's CPU from the engine'
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2116`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2129`.
 
 #### `HL_FP_HEAD_BONE` - developer
 
@@ -10789,7 +10821,7 @@ undocumented: gpu/vk/vk_replay.cpp:8419 (in `thread_main()`) reads it as a text 
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2470`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2483`.
 
 #### `HL_RB_CLASSES` - developer
 
@@ -11069,7 +11101,7 @@ HL_WRAP_TEST=1 (off by default): the function-wrap proof. Wraps f_800219e0, a ge
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:779`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:780`.
 
 ## Host and OS (`HOS_*` and the system's variables)
 
@@ -11537,7 +11569,7 @@ XInput's pads into raw and s: the thread's last reading (the thread starts at th
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:732`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/nn_hid.c:733`.
 
 #### `MESA_VK_ENABLE_SUBMIT_THREAD` - developer
 
@@ -12413,7 +12445,7 @@ A region the game frees (`FreeAddressRegion`) keeps its mapped pages in the used
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2369`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2382`.
 
 #### `HOS_SCAN_DT` - developer
 
@@ -12433,7 +12465,7 @@ HOS_SCAN_DT=<file prefix> (diagnostic): writes every float in guest memory betwe
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2559`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2572`.
 
 #### `HOS_STEP_STEADY` - developer
 
@@ -13067,7 +13099,7 @@ Every Horizon call logged, as `--trace` does.
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2490`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2503`.
 
 #### `HOS_VCORE_LOG` - diagnostic
 
@@ -15763,7 +15795,7 @@ undocumented: host/nvn_native.c:1210 (in `held_init()`) reads it as an on/off sw
 
 **When a player would use it:** For a bug report or a measurement: set it only when a maintainer asks, and keep the log, dump or numbers it writes.
 
-**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2279`.
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:2292`.
 
 #### `RX_CHECK_ATTRS` - diagnostic
 
@@ -16481,7 +16513,7 @@ No look for a newer release at the start.
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In the build's environment (the builder or the command line), before the build runs. **Read at:** `host/hos_main.c:2207`.
+**Set it:** In the build's environment (the builder or the command line), before the build runs. **Read at:** `host/hos_main.c:2220`.
 
 #### `HOOKSHOT_OWN_APP` - developer
 
