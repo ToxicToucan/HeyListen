@@ -512,8 +512,9 @@ bool create_device() {
     // (hookshot) on by default: with a marker before each draw and dispatch the device has not been lost (five
     // runs); without them it was, every run, shortly after OoT's first gameplay frames (nvlddmkm event 153; the
     // extension alone, RX_VK_CHECKPOINTS=ext, did not keep it). The race they hide is not found yet.
-    // RX_VK_CHECKPOINTS=0: off
-    if (!getenv("RX_VK_CHECKPOINTS") || strcmp(getenv("RX_VK_CHECKPOINTS"), "0") != 0)
+    // (fork, 2026-11-30, after Longshot 53ab0ceb9 #2836, GPL-3.0: off by default, the markers cost recording time on every draw;
+    // Longshot judged the device loss gone) RX_VK_CHECKPOINTS=1 (or ext): on again, if a device loss shows up
+    if (getenv("RX_VK_CHECKPOINTS") && strcmp(getenv("RX_VK_CHECKPOINTS"), "0") != 0)
         optional(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME, dev.checkpoints);
     // (asked for only: a marker written twice a draw, where the NV ones are not there to hide a race)
     if (const char* c = getenv("RX_VK_CHECKPOINTS"); !dev.checkpoints && c && strcmp(c, "0") != 0 && strcmp(c, "ext") != 0)
