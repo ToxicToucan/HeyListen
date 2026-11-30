@@ -9,6 +9,8 @@
 //
 // Pipelines persist in a VkPipelineCache next to the executable (mkw_vk_pipelines.bin).
 #include <algorithm>
+#include <tuple>
+#include "checkpoint_mask.h"
 #include <cmath>
 #include <filesystem>
 #include <iterator>
@@ -84,6 +86,7 @@
 #include "prepare_work.h"   // (what a program of the seed costs a preparation: its progress bar)
 #include "mesh_conv.h"   // (RX_VK_MESH_CONV: the indirect mesh draws' ring slots and the batch at the game's barriers)
 #include "lowend_rule.h"   // (the Volumetric fog row: the fog's programs)
+#include "equal_depth_rule.h"   // (the EQUAL depth margin's default)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
@@ -616,7 +619,7 @@ bool desc_pool_keep() {
     return v;
 }
 constexpr uint32_t kExtraIdle = 120;   // (recordings of a slot that did not need its idle extra pools before they are destroyed)
-VkDescriptorPool make_pool(uint32_t shift = 0) {
+VkDescriptorPool make_pool(uint32_t shift = 0, bool force = false) {
     // (each recording's pool: 8192 sets of up to 32768 descriptors a type, for the programs with more descriptors than the push limit,
     // 24 or 48 pools at once, and the driver may keep host memory for all of that. A pool that runs out is followed by another of the same
     // size (cur->extra), so a smaller one is safe, and costs a pool made and destroyed per recording in a scene that needs more.
@@ -632,7 +635,10 @@ VkDescriptorPool make_pool(uint32_t shift = 0) {
     ci.poolSizeCount = (uint32_t)std::size(sizes);
     ci.pPoolSizes = sizes;
     VkDescriptorPool p = VK_NULL_HANDLE;
-    vkCreateDescriptorPool(dev.device, &ci, nullptr, &p);
+    // (LAP2: the driver's own host memory for the pool; with RX_VK_MEM_GUARD=1 none is asked while the PC's RAM is short, and a pool the
+    // driver refuses is no pool: the callers leave their draw out)
+    if (!force && !ram_guard_pool_ok()) return VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(dev.device, &ci, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
     return p;
 }
 
@@ -891,31 +897,59 @@ void ensure_layout(Program& p) {
 // ---- the pipeline cache, on disk ----
 VkPipelineCache pcache = VK_NULL_HANDLE;
 namespace { void ledger_drop_all(); }
+std::atomic<bool> pcache_released{false};   // (FOOT2, RX_VK_PCACHE_RELEASE=1: the loaded cache was let go after the start-up precompile; what play builds goes to pcache_play_path instead)
 bool pcache_loaded = false;   // (TICK-038: it began with this device's and driver's data from the file)
 std::string pcache_path;
 std::atomic<int64_t> pcache_built_since_save{0};
-// (HeyListen) RX_VK_PCACHE_MISSES=0: every pipeline made counts toward a save of the cache, as before
-bool pcache_misses_only() {
-    static const bool v = !getenv("RX_VK_PCACHE_MISSES") || atoi(getenv("RX_VK_PCACHE_MISSES")) != 0;
+// (FOOT3, behind RX_VK_PCACHE_RELEASE) What play builds when the file is not saved at all is compiled again by a later session, at
+// the zone entry that first needs it: the empty cache the release leaves is created from a small file of its own
+// (mkw_vk_pipelines_play.bin, the pipelines play met) and each save in play writes back what it has taken in since.
+std::string pcache_play_path;
+std::vector<uint8_t> pcache_play_data;   // (what the play file held at this start: the fresh cache's initial data)
+std::atomic<size_t> pcache_play_known_bytes{0};   // (the size of its data as last read or written)
+std::atomic<int64_t> pcache_play_saved_at_s{-1};
+std::atomic<int64_t> pcache_new_total{0};
+// (FOOT2, RX_VK_PCACHE_RELEASE=1, off by default) The driver holds the cache file's whole data (2.1 GB here) and every pipeline it
+// built from it in host memory for the session (nvoglv64's arenas: 6 GB of commit, 5.8 GB of it resident in the first minute, 2 GB
+// of it this cache). The start-up precompile built everything the notes name; the cache is let go after it and an empty one takes
+// its place, created from the play file above (FOOT3), so that a later session finds the pipelines play built instead of compiling
+// them. The file on disk stays as it was: the next start's precompile finds it all again.
+bool pcache_release_wanted() {
+    static const bool v = getenv("RX_VK_PCACHE_RELEASE") && atoi(getenv("RX_VK_PCACHE_RELEASE")) != 0;
     return v;
 }
-// (hookshot) The size of the cache's data when it was last read or written. The count above takes in every pipeline made
-// with the cache, the ones it already held too: the precompile's ~13,000 at each start, all found in the cache, made the
-// first check in play (present 300) write the whole cache again, 1.1 GB, at every start, the file the same 1146 MB each
-// time. On a SATA SSD that write took 4-10 s and left the disk's reads slow (10-450 ms) for the minutes after, the game's
-// own reads too. A save asks the driver the data's size first (no data is copied for that) and writes only a different
-// size: data the cache took in since. The pipeline creation feedback cannot tell the new ones apart: NVIDIA's driver reports
-// most precompiled pipelines as not found in the app's cache (~460 of ~12,900 here), which it then serves from its own.
-std::atomic<size_t> pcache_saved_size{0};
-void pcache_init() {
-    if (pcache) return;
-    char exe[MAX_PATH];
-    const DWORD n = game_module_path(exe, MAX_PATH);
-    std::string dir(exe, n);
-    dir = dir.substr(0, dir.find_last_of("\\/") + 1);
-    pcache_path = dir + "mkw_vk_pipelines.bin";
+// (FOOT3, 27 Nov) The release destroys the cache it replaces. It ran on the precompile's last worker, which the start does not wait
+// for (the game goes on once every pipeline is done, before that worker calls precompile_finished), and nothing kept another thread
+// from being inside the driver with the old handle at that moment: a pipeline built in play, a compute program's first dispatch, or a
+// save's fetch of the cache's data (outside Intel there is no fetch lock). A save that straddled the swap could also fetch the size
+// from one cache and the data from the other and write the small one over mkw_vk_pipelines.bin. So, while the release is still to
+// come, every use of the handle holds this shared and reads pcache under it (the callers' copy may be the old one), and the release
+// takes it exclusive: it waits for the builds and saves under way, and those after it see the new cache. Once released nothing more
+// is swapped and no lock is taken. Nested holds on one thread count, not lock again (a waiting writer would stall a second shared lock)
+std::shared_mutex pcache_swap_mu;
+thread_local int pcache_swap_depth = 0;
+struct PcacheSwapHold {
+    bool on = false, nested = false;
+    PcacheSwapHold() {
+        if (pcache_swap_depth > 0) {
+            nested = true, pcache_swap_depth++;
+            return;
+        }
+        if (!pcache_release_wanted() || pcache_released.load(std::memory_order_acquire)) return;
+        pcache_swap_mu.lock_shared();
+        on = true, pcache_swap_depth = 1;
+    }
+    ~PcacheSwapHold() {
+        if (nested) pcache_swap_depth--;
+        else if (on) pcache_swap_depth = 0, pcache_swap_mu.unlock_shared();
+    }
+    PcacheSwapHold(const PcacheSwapHold&) = delete;
+    PcacheSwapHold& operator=(const PcacheSwapHold&) = delete;
+};
+/// A pipeline cache file's data, or empty when there is none, it is another device's or driver's, or it is not a pipeline cache
+std::vector<uint8_t> pcache_file_data(const std::string& path) {
     std::vector<uint8_t> data;
-    if (FILE* f = fopen(pcache_path.c_str(), "rb")) {
+    if (FILE* f = fopen(path.c_str(), "rb")) {
         _fseeki64(f, 0, SEEK_END);
         const int64_t sz = _ftelli64(f);
         _fseeki64(f, 0, SEEK_SET);
@@ -937,6 +971,29 @@ void pcache_init() {
             std::memcmp(data.data() + 16, dev.props.pipelineCacheUUID, VK_UUID_SIZE))
             data.clear();
     }
+    return data;
+}
+// (HeyListen) RX_VK_PCACHE_MISSES=0: every pipeline made counts toward a save of the cache, as before
+bool pcache_misses_only() {
+    static const bool v = !getenv("RX_VK_PCACHE_MISSES") || atoi(getenv("RX_VK_PCACHE_MISSES")) != 0;
+    return v;
+}
+// (hookshot) The size of the cache's data when it was last read or written. The count above takes in every pipeline made
+// with the cache, the ones it already held too: the precompile's ~13,000 at each start, all found in the cache, made the
+// first check in play (present 300) write the whole cache again, 1.1 GB, at every start, the file the same 1146 MB each
+// time. On a SATA SSD that write took 4-10 s and left the disk's reads slow (10-450 ms) for the minutes after, the game's
+// own reads too. A save asks the driver the data's size first (no data is copied for that) and writes only a different
+// size: data the cache took in since. The pipeline creation feedback cannot tell the new ones apart: NVIDIA's driver reports
+// most precompiled pipelines as not found in the app's cache (~460 of ~12,900 here), which it then serves from its own.
+std::atomic<size_t> pcache_saved_size{0};
+void pcache_init() {
+    if (pcache) return;
+    char exe[MAX_PATH];
+    const DWORD n = game_module_path(exe, MAX_PATH);
+    std::string dir(exe, n);
+    dir = dir.substr(0, dir.find_last_of("\\/") + 1);
+    pcache_path = dir + "mkw_vk_pipelines.bin";
+    std::vector<uint8_t> data = pcache_file_data(pcache_path);
     VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     ci.initialDataSize = data.size();
     ci.pInitialData = data.empty() ? nullptr : data.data();
@@ -950,6 +1007,14 @@ void pcache_init() {
     size_t held = 0;
     if (pcache && vkGetPipelineCacheData(dev.device, pcache, &held, nullptr) == VK_SUCCESS) pcache_saved_size = held;
     logf("vk: pipeline cache %s (%zu KB)", pcache_path.c_str(), data.size() >> 10);
+    // (FOOT3) the play file, read now for the cache the release makes after the precompile: it holds what play met last time
+    if (pcache_release_wanted()) {
+        pcache_play_path = dir + "mkw_vk_pipelines_play.bin";
+        pcache_play_data = pcache_file_data(pcache_play_path);
+        pcache_play_known_bytes = pcache_play_data.size();
+        logf("vk: the play pipeline cache %s (%zu KB): the pipelines met in play, for the empty cache the release makes",
+             pcache_play_path.c_str(), pcache_play_data.size() >> 10);
+    }
 }
 
 struct Targets {
@@ -1022,6 +1087,7 @@ __declspec(noinline) VkResult guarded_graphics(VkPipelineCache cache, const VkGr
     __try {
         return vkCreateGraphicsPipelines(dev.device, cache, 1, ci, nullptr, pl);
     } __except (1) {
+        logf("vk: the driver faulted compiling a graphics pipeline (exception %#lx): that one is left out", (unsigned long)GetExceptionCode());
         return VK_ERROR_UNKNOWN;
     }
 }
@@ -1029,6 +1095,7 @@ __declspec(noinline) VkResult guarded_compute_once(VkPipelineCache cache, const 
     __try {
         return vkCreateComputePipelines(dev.device, cache, 1, ci, nullptr, pl);
     } __except (1) {
+        logf("vk: the driver faulted compiling a compute pipeline (exception %#lx): that one is left out", (unsigned long)GetExceptionCode());
         return (VkResult)-77;   // (a fault in the driver, told apart from what it returns)
     }
 }
@@ -1204,10 +1271,14 @@ VkResult note_out_of_memory(VkResult r) {
     return r;
 }
 VkResult guarded_graphics_held(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* ci, VkPipeline* pl) {
+    const PcacheSwapHold swap;   // (FOOT3: the release's swap waits for this build; the only cache passed here is pcache, read now)
+    if (cache) cache = pcache;
     PcacheUse use(cache);
     return note_out_of_memory(guarded_graphics(cache, ci, pl));
 }
 VkResult guarded_compute_held(VkPipelineCache cache, const VkComputePipelineCreateInfo* ci, VkPipeline* pl) {
+    const PcacheSwapHold swap;
+    if (cache) cache = pcache;
     PcacheUse use(cache);
     return note_out_of_memory(guarded_compute(cache, ci, pl));
 }
@@ -1316,7 +1387,7 @@ std::string pipe_notes_path() {
 // notes were written for:
 //   format      this layout of the header and of a record
 //   key_version bumped by hand when pipeline_key() or the way a note is built changes meaning
-//   note_size   sizeof(PipeNote), and state: HOOKSHOT_STATE_STAMP (nx2/build.py: the hash of vk_state.h, vk_api.h, vk_draw.h, rx_nvn.h)
+//   note_size   sizeof(PipeNote), and state: HOOKSHOT_STATE_STAMP (nx2/build.py: the hash of vk_state.h, vk_draw.h, rx_nvn.h: not vk_api.h, nx2/translator_files.py)
 //   translator  program_cache_stamp() when it was written (HOOKSHOT_SHADER_STAMP: the shader translation)
 // A file whose format, key_version, note_size or state differs is of no use and is started again. One whose translator differs is
 // CARRIED: its notes are kept, every pipeline is made again from them with the new translation (never trusted as built: the
@@ -2328,7 +2399,8 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     if (!p.mesh) {
         dyn.push_back(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY);
         dyn.push_back(VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE);
-        dyn.push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE);
+        // The fallback vertex stage reads records by vertex index, with no vertex buffers bound.
+        if (!p.fallback) dyn.push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE);
     }
     if (dev.eds3_blend) {
         dyn.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
@@ -2425,6 +2497,16 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
             }
         }
     }
+#ifdef _WIN32
+    // AMD's optimizer can leave this cloth color pipeline pending after its depth pass has drawn (issues #461, #1540).
+    if (p.key == 0x5fa56485a6b07619ull) {
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        props.pNext = &driver;
+        vkGetPhysicalDeviceProperties2(dev.physical, &props);
+        if (driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY) ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    }
+#endif
     if (cold) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     // (HeyListen, RX_VK_PCACHE_MISSES: whether the pipeline cache had it. A hit adds nothing to the cache: counted as built, the
     // 1.2 GB cache was fetched and written again at every scene load, whose pipelines all come from it)
@@ -2472,7 +2554,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     if (!driver_cache_only &&
         !(pcache_misses_only() && (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) &&
           (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT)))
-        pcache_built_since_save++;
+        pcache_built_since_save++, pcache_new_total++;
     st_pipeline_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     return pl;
 }
@@ -3598,6 +3680,11 @@ int meter_log_rows() {
     static const int rows = getenv("HL_METER_LOG") ? atoi(getenv("HL_METER_LOG")) : 0;
     return rows;
 }
+// (FLASH1) HL_METER_TRACE=1: every meter read and every shot's mean luminance, one row each (vk_replay.cpp; default off)
+bool meter_trace_on() {
+    static const bool on = getenv("HL_METER_TRACE") && atoi(getenv("HL_METER_TRACE")) != 0;
+    return on;
+}
 namespace {
 void meter_work_note(uint64_t key, const MeterOut& m, bool dispatch) {
     if (meter_log_rows() <= 0) return;
@@ -4348,7 +4435,13 @@ bool bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bp, const Program
         if (keep && cur->extra_used < cur->extra.size()) {   // (an idle one kept from an earlier recording: reset already)
             cur->extra_used++;
         } else {
-            cur->extra.push_back(make_pool());
+            const VkDescriptorPool np = make_pool();
+            if (!np) {   // (LAP2: no pool could be made: the draw is left out, as when a second set is refused below)
+                ram_guard_draw_left_out();
+                prof_desc[PD_POOL] += prof_now() - pool_t0;
+                return false;
+            }
+            cur->extra.push_back(np);
             if (keep) cur->extra_used = cur->extra.size();
         }
         ai.descriptorPool = cur->extra.back();
@@ -4374,7 +4467,7 @@ bool bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bp, const Program
 // (flags: what a mesh draw is, set by checkpoint_flags: kCpKnown it was noted, kCpTask a task stage, kCpCount its count read from a GPU buffer,
 // kCpConverted its records the conversion's copy; the conversion's own markers, 's' fill and 'y' copy, name the arguments' address as prog)
 constexpr uint8_t kCpKnown = 1, kCpTask = 2, kCpCount = 4, kCpConverted = 8;
-struct Checkpoint { uint64_t prog; uint64_t frame; uint32_t seq; char kind; char shape; uint8_t flags; uint32_t a, b, c; };
+struct Checkpoint { uint64_t prog; uint64_t frame; uint32_t seq; char kind; char shape; uint8_t flags; uint32_t a, b, c; uint32_t cb = 0, pos = 0; };   // (cb, pos: RX_VK_CHECKPOINTS=2, the command buffer's number and the marker's place in it)
 Checkpoint checkpoints[1 << 16];
 std::atomic<uint32_t> checkpoint_n{0};
 
@@ -4383,6 +4476,28 @@ std::atomic<uint32_t> checkpoint_n{0};
 VkBuffer marker_buffer = VK_NULL_HANDLE;
 volatile uint32_t* marker_words = nullptr;
 
+// (RADEON2) RX_VK_CHECKPOINTS_MASK: the kinds of marker written; RX_VK_CHECKPOINTS_STAGE: where in the pipe (the AMD markers only; the NV
+// checkpoint is one call). Read once; a line that does not parse means all (the start-up log says so).
+uint32_t checkpoint_mask_bits() {
+    static const uint32_t m = [] { uint32_t v; cpmask::parse_mask(getenv("RX_VK_CHECKPOINTS_MASK"), &v); return v; }();
+    return m;
+}
+int checkpoint_stage_bits() {
+    static const int s = [] { int v; cpmask::parse_stage(getenv("RX_VK_CHECKPOINTS_STAGE"), &v); return v; }();
+    return s;
+}
+/// whether a marker of this kind is written (mesh: the draw's program is a mesh one)
+inline bool checkpoint_kind_written(char kind, bool mesh = false) {
+    return (checkpoint_mask_bits() & cpmask::class_of(kind, mesh)) != 0;
+}
+// (a marker's two words: with one stage written the other word never comes: TOP alone, "reached" stands for both; BOTTOM alone, "finished
+// its earlier work" does)
+inline bool marker_reached(uint32_t i, uint32_t s) {
+    return (checkpoint_stage_bits() == cpmask::kBottom ? marker_words[2 * i + 1] : marker_words[2 * i]) == s;
+}
+inline bool marker_done(uint32_t i, uint32_t s) {
+    return (checkpoint_stage_bits() == cpmask::kTop ? marker_words[2 * i] : marker_words[2 * i + 1]) == s;
+}
 // (RX_VK_CHECKPOINTS=ext: the extension on, no markers: which of the two keeps the device from being lost)
 bool checkpoint_markers() {
     static const bool on = !getenv("RX_VK_CHECKPOINTS") || strcmp(getenv("RX_VK_CHECKPOINTS"), "ext") != 0;
@@ -4391,10 +4506,59 @@ bool checkpoint_markers() {
 bool checkpoints_on() {
     return ((dev.checkpoints && vkCmdSetCheckpointNV) || marker_words) && checkpoint_markers();
 }
+/// What is written, once at start-up (the device's markers are known by then)
+void checkpoint_mask_log_now() {
+    if (!checkpoints_on()) return;
+    const char* me = getenv("RX_VK_CHECKPOINTS_MASK");
+    const char* se = getenv("RX_VK_CHECKPOINTS_STAGE");
+    uint32_t m; int st;
+    const bool mok = cpmask::parse_mask(me, &m), sok = cpmask::parse_stage(se, &st);
+    if (!mok) logf("vk: RX_VK_CHECKPOINTS_MASK=\"%s\" is not a list of the letters %s: all kinds are written", me, cpmask::kLetters);
+    if (!sok) logf("vk: RX_VK_CHECKPOINTS_STAGE=\"%s\" is not top, bottom or both: both", se);
+    logf("vk: RX_VK_CHECKPOINTS: kinds written \"%s\" (%s; mask %#x of %#x), stage %s%s", cpmask::letters_of(m).c_str(),
+         m == cpmask::kAll ? "all" : "some", m, (uint32_t)cpmask::kAll, st == cpmask::kTop ? "top" : st == cpmask::kBottom ? "bottom" : "both",
+         marker_words ? " (two buffer-marker writes a marker unless one stage is asked for)" : " (NV checkpoints: one call a marker, the stage does not apply)");
+}
+
+
+// ---- RX_VK_CHECKPOINTS=2 (RADEON1): the command buffers, and which one each marker is in ----
+// The sequence numbers of the markers are made in recording order, across threads: not the order the GPU runs them in. At level 2 each
+// command buffer gets a number when it begins (diag_cb_begin), the order the queue got it in when it is submitted (diag_cb_submit), and
+// each marker the buffer and its place in it: the report orders the markers by (submission, place in the buffer).
+int checkpoint_level_value() {
+    static const int v = [] {
+        const char* e = getenv("RX_VK_CHECKPOINTS");
+        return e ? std::max(0, atoi(e)) : 0;
+    }();
+    return v;
+}
+struct DiagCb {
+    uint32_t id = 0;       // (0: the slot is empty)
+    char role = '?';       // (what the replay says the buffer is: diag_cb_role)
+    uint64_t frame = 0;
+    uint32_t submit = 0;   // (its place in the queue's order, 0: not submitted)
+    uint32_t n = 0;        // (markers so far)
+    bool ended = false;
+};
+constexpr uint32_t kDiagCbs = 1u << 14;
+DiagCb diag_cbs[kDiagCbs];
+std::atomic<uint32_t> diag_cb_n{0}, diag_submit_n{0};
+std::mutex diag_mu;
+std::unordered_map<VkCommandBuffer, uint32_t> diag_cur;   // (the buffer's number while it records or waits)
+void diag_stamp(VkCommandBuffer cmd, Checkpoint& k) {
+    if (checkpoint_level_value() < 2) return;
+    std::lock_guard lk(diag_mu);
+    const auto it = diag_cur.find(cmd);
+    if (it == diag_cur.end()) return;
+    DiagCb& c = diag_cbs[it->second & (kDiagCbs - 1)];
+    if (c.id != it->second) return;
+    k.cb = c.id, k.pos = ++c.n;
+}
 void set_checkpoint(VkCommandBuffer cmd, uint32_t i, uint32_t seq) {
     if (marker_words) {
-        vkCmdWriteBufferMarkerAMD(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, marker_buffer, 8ull * i, seq);
-        vkCmdWriteBufferMarkerAMD(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, marker_buffer, 8ull * i + 4, seq);
+        const int st = checkpoint_stage_bits();   // (RADEON2: RX_VK_CHECKPOINTS_STAGE)
+        if (st & cpmask::kTop) vkCmdWriteBufferMarkerAMD(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, marker_buffer, 8ull * i, seq);
+        if (st & cpmask::kBottom) vkCmdWriteBufferMarkerAMD(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, marker_buffer, 8ull * i + 4, seq);
     } else {
         vkCmdSetCheckpointNV(cmd, (void*)(uintptr_t)(i + 1));
     }
@@ -4423,8 +4587,10 @@ thread_local uint32_t checkpoint_last = 0;   // (this thread's latest marker: ch
 void checkpoint(VkCommandBuffer cmd, const Program& p, char kind) {
     if (!checkpoints_on()) return;
     FINE_SCOPE(FT_CKPT);
+    if (!checkpoint_kind_written(kind, p.mesh || p.fallback)) { checkpoint_last = 0; return; }   // (RADEON2: not in the mask)
     const uint32_t seq = checkpoint_seq(), i = (seq - 1) & 0xFFFF;
     checkpoints[i] = {p.key, texture_frame_no(), seq, kind, 0, 0, 0, 0, 0};
+    diag_stamp(cmd, checkpoints[i]);
     checkpoint_last = seq;
     set_checkpoint(cmd, i, seq);
 }
@@ -4472,7 +4638,13 @@ const char* checkpoint_kind(char c) {
     return c == 'd' ? "draw of program" : c == 'c' ? "dispatch of program" : c == 'i' ? "INDIRECT dispatch of program"
          : c == 'm' ? "mirror sync of pool"
          : c == 'b' ? "write-back of pool" : c == 'w' ? "write-back diff pass, chunk count" : c == 'u' ? "upload of texture"
-         : c == 'g' ? "GPU unswizzle of texture"
+         : c == 'g' ? "GPU unswizzle of texture" : c == 'h' ? "guessed heads' checked write-back pass, chunk count"
+         : c == '[' ? "COMMAND BUFFER BEGIN" : c == ']' ? "COMMAND BUFFER END" : c == 'B' ? "BARRIER (memory, buffer, image counts)"
+         : c == 'R' ? "PASS BEGIN (width, height, colour attachments)" : c == 'r' ? "PASS END"
+         : c == 'k' ? "COPY buffer to buffer (regions, first size, second size)" : c == 'e' ? "COPY buffer to image (regions)"
+         : c == 'a' ? "COPY image to image (regions)" : c == 'o' ? "COPY image to buffer (regions)" : c == 'x' ? "BLIT image (regions)"
+         : c == 'l' ? "CLEAR colour image (ranges)" : c == 'n' ? "CLEAR depth-stencil image (ranges)" : c == 'A' ? "CLEAR attachments (count)"
+         : c == 'f' ? "FILL buffer (offset, size)" : c == 'q' ? "UPDATE buffer (offset, size)" : c == 'v' ? "RESOLVE image (regions)"
          : "?";
 }
 /// A marker's label for the report: its kind, told apart by what the draw is (the mesh draws are 'd' too, their shape says so) and by
@@ -4566,12 +4738,61 @@ void device_fault_report() {
              (unsigned long long)v.vendorFaultData);
 }
 
+void checkpoint_mask_log() { checkpoint_mask_log_now(); }   // (RADEON2: vk_internal.h; the anonymous namespace holds the rest)
 void checkpoint_mark(VkCommandBuffer cmd, uint64_t key, char kind, char shape, uint32_t a, uint32_t b, uint32_t c) {
     if (!checkpoints_on()) return;
+    if (!checkpoint_kind_written(kind)) { checkpoint_last = 0; return; }   // (RADEON2: not in the mask)
     const uint32_t seq = checkpoint_seq(), i = (seq - 1) & 0xFFFF;   // (TICK-061: see checkpoint_seq)
     checkpoints[i] = {key, texture_frame_no(), seq, kind, shape, 0, a, b, c};
+    diag_stamp(cmd, checkpoints[i]);
     checkpoint_last = 0;
     set_checkpoint(cmd, i, seq);
+}
+
+// ---- RX_VK_CHECKPOINTS=2: the markers of command buffers, passes, barriers, copies, clears and blits (vk_diag.cpp calls these) ----
+int checkpoint_level() { return checkpoint_level_value(); }
+/// A marker that leaves checkpoint_last alone (the draw's own marker is still to be told its work)
+void diag_mark(VkCommandBuffer cmd, char kind, char shape, uint32_t a, uint32_t b, uint32_t c, uint64_t key) {
+    if (checkpoint_level_value() < 2 || !checkpoints_on() || !checkpoint_kind_written(kind)) return;
+    const uint32_t seq = checkpoint_seq(), i = (seq - 1) & 0xFFFF;
+    checkpoints[i] = {key, texture_frame_no(), seq, kind, shape, 0, a, b, c};
+    diag_stamp(cmd, checkpoints[i]);
+    set_checkpoint(cmd, i, seq);
+}
+void diag_cb_begin(VkCommandBuffer cmd) {
+    if (checkpoint_level_value() < 2) return;
+    {
+        std::lock_guard lk(diag_mu);
+        const uint32_t id = ++diag_cb_n;
+        DiagCb& c = diag_cbs[id & (kDiagCbs - 1)];
+        c = DiagCb{};
+        c.id = id, c.frame = texture_frame_no();
+        diag_cur[cmd] = id;
+    }
+    diag_mark(cmd, '[', 0, 0, 0, 0, 0);
+}
+void diag_cb_end(VkCommandBuffer cmd) {
+    if (checkpoint_level_value() < 2) return;
+    diag_mark(cmd, ']', 0, 0, 0, 0, 0);
+    std::lock_guard lk(diag_mu);
+    if (const auto it = diag_cur.find(cmd); it != diag_cur.end()) diag_cbs[it->second & (kDiagCbs - 1)].ended = true;
+}
+/// what the replay says the buffer on cmd is: U uploads, M main, I a segment's init, T tail, S a segment, L a late fix, B blit / present, R readback, ? unknown
+void diag_cb_role(VkCommandBuffer cmd, char role) {
+    if (checkpoint_level_value() < 2) return;
+    std::lock_guard lk(diag_mu);
+    if (const auto it = diag_cur.find(cmd); it != diag_cur.end()) {
+        DiagCb& c = diag_cbs[it->second & (kDiagCbs - 1)];
+        if (c.id == it->second) c.role = role;
+    }
+}
+void diag_cb_submit(VkCommandBuffer cmd) {
+    if (checkpoint_level_value() < 2) return;
+    std::lock_guard lk(diag_mu);
+    if (const auto it = diag_cur.find(cmd); it != diag_cur.end()) {
+        DiagCb& c = diag_cbs[it->second & (kDiagCbs - 1)];
+        if (c.id == it->second) c.submit = ++diag_submit_n;
+    }
 }
 
 namespace { void buffer_markers_watch(); }
@@ -4635,14 +4856,89 @@ std::string marker_seen_text(uint32_t seq, uint32_t now_ms) {
 }
 // ---- end of the ring ----
 
+
+// (RADEON1, RX_VK_CHECKPOINTS=2) The markers in the order the queue got them: by the command buffer's place in the submissions, then by place in
+// the buffer. The first one whose "all earlier work finished" mark is not written is where the GPU is: 40 markers before it and 40 after, each
+// with whether the GPU reached it and finished the work before it, and with its command buffer. Then the last submissions' buffers.
+struct DiagItem { uint32_t seq, cb, pos, submit; bool reached, done; };
+std::vector<DiagItem> diag_items(uint32_t first, uint32_t n) {
+    std::vector<DiagItem> v;
+    std::lock_guard lk(diag_mu);
+    for (uint32_t s = first; s && s <= n; s++) {
+        const Checkpoint& k = checkpoints[(s - 1) & 0xFFFF];
+        if (k.seq != s) continue;
+        const uint32_t i = (s - 1) & 0xFFFF;
+        DiagItem d{s, k.cb, k.pos, 0, marker_reached(i, s), marker_done(i, s)};
+        if (k.cb) {
+            const DiagCb& c = diag_cbs[k.cb & (kDiagCbs - 1)];
+            if (c.id == k.cb) d.submit = c.submit;
+        }
+        v.push_back(d);
+    }
+    return v;
+}
+void buffer_markers_report2(uint32_t first, uint32_t n) {
+    std::vector<DiagItem> v = diag_items(first, n);
+    // (not in a command buffer of the hooks, or not submitted: after the rest, by their numbers)
+    const auto key = [](const DiagItem& d) { return std::make_tuple(d.cb && d.submit ? 0 : 1, d.submit, d.cb, d.cb ? d.pos : d.seq); };
+    std::sort(v.begin(), v.end(), [&](const DiagItem& a, const DiagItem& b) { return key(a) < key(b); });
+    size_t stuck = v.size();
+    for (size_t i = 0; i < v.size(); i++)
+        if (v[i].cb && v[i].submit && !v[i].done) { stuck = i; break; }
+    uint32_t reached = 0, done = 0, unsub = 0;
+    for (const DiagItem& d : v) reached += d.reached, done += d.done, unsub += !(d.cb && d.submit);
+    logf("vk: diag report (RX_VK_CHECKPOINTS=2): %zu markers in the ring (%u reached, %u with their earlier work finished, %u in no submitted command buffer of the hooks), in submission order", v.size(), reached, done, unsub);
+    if (stuck == v.size()) {
+        logf("vk: diag report: every marker of a submitted command buffer finished its earlier work: the GPU is stuck after the last one, or behind work no marker names (an upload's decode, a present, a wait)");
+        stuck = 0;
+        for (size_t i = 0; i < v.size(); i++) if (v[i].cb && v[i].submit) stuck = i;
+    }
+    const size_t from = stuck > 40 ? stuck - 40 : 0, to = std::min(v.size(), stuck + 40);
+    logf("vk: diag report: the first marker whose earlier work did not finish is number %zu of the order: the 80 around it (R reached, D earlier work finished; > the stuck one)", stuck);
+    uint32_t last_cb = ~0u;
+    for (size_t i = from; i < to; i++) {
+        const DiagItem& d = v[i];
+        const Checkpoint& k = checkpoints[(d.seq - 1) & 0xFFFF];
+        char role = '?';
+        uint64_t frame = k.frame;
+        {
+            std::lock_guard lk(diag_mu);
+            if (d.cb && diag_cbs[d.cb & (kDiagCbs - 1)].id == d.cb) role = diag_cbs[d.cb & (kDiagCbs - 1)].role;
+        }
+        if (d.cb != last_cb) {
+            logf("vk:   -- command buffer #%u, role %c, submission %u, frame %llu --", d.cb, role, d.submit, (unsigned long long)frame);
+            last_cb = d.cb;
+        }
+        logf("vk:   %c%c%c marker %u cb #%u pos %u: %s %016llx%s [a=%u b=%u c=%u]", i == stuck ? '>' : ' ', d.reached ? 'R' : '-', d.done ? 'D' : '-', d.seq,
+             d.cb, d.pos, checkpoint_label(k), (unsigned long long)k.prog, checkpoint_work_text(k).c_str(), k.a, k.b, k.c);
+    }
+    {   // (the last submissions: what each carried and how far the GPU got in it)
+        struct Row { uint32_t submit, id, n, reached, done; char role; uint64_t frame; bool ended; };
+        std::vector<Row> rows;
+        {
+            std::lock_guard lk(diag_mu);
+            for (const DiagCb& c : diag_cbs) if (c.id && c.submit) rows.push_back({c.submit, c.id, c.n, 0, 0, c.role, c.frame, c.ended});
+        }
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.submit < b.submit; });
+        for (Row& r : rows)
+            for (const DiagItem& d : v) if (d.cb == r.id) r.reached += d.reached, r.done += d.done;
+        const size_t k0 = rows.size() > 16 ? rows.size() - 16 : 0;
+        logf("vk: diag report: the last %zu submitted command buffers (submission, buffer, role, frame, markers, reached, earlier work finished):", rows.size() - k0);
+        for (size_t i = k0; i < rows.size(); i++)
+            logf("vk:   submission %u: cb #%u role %c frame %llu: %u markers, %u reached, %u finished%s", rows[i].submit, rows[i].id, rows[i].role,
+                 (unsigned long long)rows[i].frame, rows[i].n, rows[i].reached, rows[i].done, rows[i].ended ? "" : " (never ended)");
+    }
+    logf("vk: diag report: the indirect mesh draws' argument words are in the GPU's memory and cannot be read after the loss (RX_VK_G3_MESHCOUNT=1 keeps a host copy of the counts)");
+}
 // (the markers the GPU reached whose earlier work never finished: the hang is in the work after the last marker that did)
 void buffer_markers_report() {
     const uint32_t n = checkpoint_n.load(), first = n > 0xFFFF ? n - 0xFFFF : 1;
+    if (checkpoint_level_value() >= 2) buffer_markers_report2(first, n);
     uint32_t reached = 0, last_done = 0;
     std::vector<uint32_t> stuck;
     for (uint32_t s = first; s && s <= n; s++) {
         const uint32_t i = (s - 1) & 0xFFFF;
-        const bool r = marker_words[2 * i] == s, d = marker_words[2 * i + 1] == s;
+        const bool r = marker_reached(i, s), d = marker_done(i, s);
         reached += r;
         if (d) last_done = s;
         else if (r) stuck.push_back(s);
@@ -4664,7 +4960,7 @@ void buffer_markers_report() {
     // the window above, which only holds what the GPU reached)
     uint32_t lastr = last_done;
     for (uint32_t s = first; s && s <= n; s++)
-        if (marker_words[2 * ((s - 1) & 0xFFFF)] == s) lastr = s;
+        if (marker_reached((s - 1) & 0xFFFF, s)) lastr = s;
     if (lastr < n) {
         logf("vk:   queued, never reached: markers %u..%u (%u)", lastr + 1, n, n - lastr);
         for (uint32_t s = lastr + 1; s <= n && s <= lastr + 8; s++) line("queued", s);
@@ -4692,7 +4988,7 @@ MarkerScan marker_scan(uint32_t note_ms = 0) {   // (note_ms: the watch's look, 
     const uint32_t first = m.n > 0xFFFF ? m.n - 0xFFFF : 1;
     for (uint32_t s = first; s && s <= m.n; s++) {
         const uint32_t i = (s - 1) & 0xFFFF;
-        const bool r = marker_words[2 * i] == s, d = marker_words[2 * i + 1] == s;
+        const bool r = marker_reached(i, s), d = marker_done(i, s);
         if (d) m.done++, m.last_done = s;
         else if (r) m.pending++;
         if (r && note_ms) {
@@ -4762,7 +5058,7 @@ void checkpoints_report() {
     logf("vk: device lost: reading %s", dev.checkpoints ? "the checkpoints"
                                         : marker_words ? "the buffer markers"
                                                        : "the fault info (RX_VK_CHECKPOINTS=1 for markers)");
-    struct FaultLast { ~FaultLast() { if (std::getenv("RX_VK_FAULT_INFO")) device_fault_report(); } } fault_last;
+    struct FaultLast { ~FaultLast() { if ((!dev.checkpoints && !marker_words) || std::getenv("RX_VK_FAULT_INFO") || checkpoint_level_value() >= 2) device_fault_report(); } } fault_last;
     const auto watched = [] {
         std::lock_guard lk(watch_mu);
         for (int i = 0; i < 40; i++)
@@ -4785,8 +5081,9 @@ void checkpoints_report() {
         if (i >= (1u << 16)) continue;
         const Checkpoint& k = checkpoints[i];
         const auto kind = checkpoint_kind;
-        logf("vk:   stage %#x: marker %u (%s %016llx%s, frame %llu)", (unsigned)c.stage, k.seq, checkpoint_label(k),
-             (unsigned long long)k.prog, checkpoint_work_text(k).c_str(), (unsigned long long)k.frame);
+        logf("vk:   stage %#x: marker %u (%s %016llx%s, frame %llu)%s", (unsigned)c.stage, k.seq, checkpoint_label(k),
+             (unsigned long long)k.prog, checkpoint_work_text(k).c_str(), (unsigned long long)k.frame,
+             k.cb ? (" in command buffer #" + std::to_string(k.cb) + ", place " + std::to_string(k.pos)).c_str() : "");
         // (the ones before it, for context)
         for (uint32_t b = 1; b <= 6; b++) {
             const Checkpoint& o = checkpoints[(i - b) & 0xFFFF];
@@ -5275,7 +5572,23 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
         // program 701ae221d88b2908) where the depth is exactly its own, and LESS_OR_EQUAL drew the whole sheet over the mountain behind:
         // a flat khaki veil on Intel (Arc 155H). The prepass's colour passes the margin was made for do not blend: some have blending
         // on with ONE, ZERO (the same as off), and those keep the margin (without it, Death Mountain Trail's ground had holes).
-        static const float eq_bias = getenv("RX_VK_EQ_BIAS") ? (float)atof(getenv("RX_VK_EQ_BIAS")) : dev.props.vendorID == 0x8086 ? 64.0f : 0.0f;
+        // (Longshot 03a6e8d0e and 641030ed9, #1801 and #2299) Not on Intel's Windows driver on discrete Battlemage (0xE2xx) and Lunar
+        // Lake (0x64xx): there the margin's LESS_OR_EQUAL passes the fragments an alpha-tested prepass cut away, and the foliage drew
+        // as solid blocks (equal_depth_rule.h). RX_VK_EQ_BIAS=64 brings the margin back
+        static const float eq_bias = [] {
+            VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 pr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+            vkGetPhysicalDeviceProperties2(dev.physical, &pr);
+            const float rule = equal_depth_rule::default_margin(pr.properties.vendorID, pr.properties.deviceID,
+                                                                drv.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS);
+            // RX_VK_EQ_BIAS=<units>: the margin towards the camera of a colour pass's EQUAL test, 0: as the game asks. Unset: 64 on
+            // Intel, 0 on Intel's Windows driver for Battlemage (0xE2xx) and Lunar Lake (0x64xx), 0 on other vendors
+            const float value = getenv("RX_VK_EQ_BIAS") ? (float)atof(getenv("RX_VK_EQ_BIAS")) : rule;
+            if (pr.properties.vendorID == equal_depth_rule::kIntel)
+                logf("vk: EQUAL depth margin: %g units%s (device %04x, driver id %d)", value, value != rule ? " (RX_VK_EQ_BIAS)" : "",
+                     pr.properties.deviceID, (int)drv.driverID);
+            return value;
+        }();
         bool blends = false;
         for (int i = 0; i < at.n && !blends && eq_bias > 0; i++) {
             const nvn_blend_st& b = s.blend[i];
@@ -5756,7 +6069,7 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
     RecordingRes& r = res[slot];
     if (!r.pool) {
         r.pool_shift = pool_shift_first();
-        r.pool = make_pool(r.pool_shift);
+        r.pool = make_pool(r.pool_shift, true);   // (a slot has a pool of its own always: the guard keeps the extra ones back)
         void* mapped = nullptr;
         RecordingRes::Stream s{};
         s.size = kStream;
@@ -6407,7 +6720,7 @@ bool stats_make_pool() {
                                                VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
                                                VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
     qi.pipelineStatistics = base;
-    if (dev.mesh_shader) {
+    if (dev.mesh_queries) {   // (not dev.mesh_shader: see where it is set)
         qi.pipelineStatistics = base | VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
                                 VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT;
         if (vkCreateQueryPool(dev.device, &qi, nullptr, &stats_pool) == VK_SUCCESS) {
@@ -7629,7 +7942,7 @@ void mesh_conv_stats(int64_t out[7]) {
 // with no error. They are most of the game's vegetation: the forest's trees, ferns and grass (GPU culling writes their counts, so they can only
 // be moved on the GPU): each count is copied into this buffer of (count, 1, 1) just before its draw. The GPU runs the copies and draws in
 // order, so a slot used again is safe. A first other than 0 has no Vulkan counterpart.
-constexpr uint32_t kMeshArgs = 1u << 18;   // (a ring: entries are reused 262144 draws on, frames after the GPU read them)
+constexpr uint32_t kMeshArgs = 1u << 19;   // (a ring: entries are reused 262144 draws on, frames after the GPU read them; ranges start in its first half)
 VkBuffer mesh_args_buffer = VK_NULL_HANDLE;
 VmaAllocation mesh_args_alloc = nullptr;
 uint32_t* mesh_args_words = nullptr;
@@ -7664,9 +7977,11 @@ bool mesh_args_ready() {
     }();
     return ok;
 }
-uint32_t mesh_args_take(uint32_t n) {   // (n entries of the ring, never entry 0; n below kMeshArgs: % 0 otherwise)
+uint32_t mesh_args_take(uint32_t n) {   // (n entries of the ring, never entry 0; n at most kMeshArgs / 2)
+    // (a fixed modulus: with one that changed with n, two draws close together could be given overlapping entries)
     static std::atomic<uint32_t> next{1};
-    const uint32_t at = next.fetch_add(n) % (kMeshArgs - n);
+    n = std::clamp<uint32_t>(n, 1, kMeshArgs / 2);
+    const uint32_t at = next.fetch_add(n) % (kMeshArgs / 2);
     return at + 1;
 }
 
@@ -7771,6 +8086,38 @@ bool fallback_buffers_of(const Program& p, FallbackBuffers*& out) {
     return true;
 }
 
+/// (MESH1, RX_VK_FALLBACK_STATS=1, off by default; AMD only: VK_AMD_shader_info) What the driver made of each fallback compute
+/// stage: registers, LDS and scratch, from which a SIMD's waves follow (GCN: 256 VGPRs a lane, 64 KB of LDS a CU). It says whether
+/// the no-mesh path is held by occupancy, by scratch or by the stages' own length. RX_VK_FALLBACK_STATS_DIR=<folder>: each stage's
+/// ISA there too (fallback_isa_<key>_<stage>.txt; made from the game's shaders, it stays on the PC)
+void fallback_stats_log(const Program& p, size_t stage, VkPipeline pl) {
+    if (!dev.amd_shader_info || !pl) return;
+    static const auto get = (PFN_vkGetShaderInfoAMD)vkGetDeviceProcAddr(dev.device, "vkGetShaderInfoAMD");
+    if (!get) return;
+    VkShaderStatisticsInfoAMD s{};
+    size_t n = sizeof s;
+    if (get(dev.device, pl, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_INFO_TYPE_STATISTICS_AMD, &n, &s) != VK_SUCCESS) return;
+    const bool mesh = stage + 1 >= p.stages.size() || p.stages[stage + 1].vk_stage != VK_SHADER_STAGE_COMPUTE_BIT;
+    logf("vk: fallback stats %016llx %s stage %zu: workgroup %ux%ux%u, VGPRs %u of %u (physical %u), SGPRs %u of %u, LDS %u bytes "
+         "(used %llu), scratch %llu bytes",
+         (unsigned long long)p.key, mesh ? "mesh" : "task", stage, s.computeWorkGroupSize[0], s.computeWorkGroupSize[1],
+         s.computeWorkGroupSize[2], s.resourceUsage.numUsedVgprs, s.numAvailableVgprs, s.numPhysicalVgprs, s.resourceUsage.numUsedSgprs,
+         s.numAvailableSgprs, s.resourceUsage.ldsSizePerLocalWorkGroup, (unsigned long long)s.resourceUsage.ldsUsageSizeInBytes,
+         (unsigned long long)s.resourceUsage.scratchMemUsageInBytes);
+    static const char* dir = getenv("RX_VK_FALLBACK_STATS_DIR");
+    if (!dir || !*dir) return;
+    size_t bytes = 0;
+    if (get(dev.device, pl, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &bytes, nullptr) != VK_SUCCESS || !bytes) return;
+    std::vector<char> text(bytes);
+    if (get(dev.device, pl, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &bytes, text.data()) != VK_SUCCESS) return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/fallback_isa_%016llx_%zu.txt", dir, (unsigned long long)p.key, stage);
+    if (FILE* f = fopen(path, "wb")) {
+        fwrite(text.data(), 1, strnlen(text.data(), bytes), f);
+        fclose(f);
+    }
+}
+
 bool fallback_compute_pipelines(Program& p) {
     static std::mutex mu;
     // (the programs whose compute pipeline the driver refused or faulted on, by key and variant: not tried again. Each try
@@ -7820,6 +8167,7 @@ bool fallback_compute_pipelines(Program& p) {
             return false;
         }
         pcache_built_since_save++;
+        fallback_stats_log(p, i, made[i]);   // (RX_VK_FALLBACK_STATS)
     }
     if (!any) return false;
     std::lock_guard lk(mu);
@@ -8499,7 +8847,9 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             cp = front;
             FINE_N(FC_FRONT_HIT, 1);
         } else {
+            program_load_async_here(true);   // (Hookshot 53c8fa5a: a cached program's read goes to the workers: vk_shader.cpp)
             cp = program_for(s, d.mesh ? ProgramKind::Mesh : ProgramKind::Graphics, types);
+            program_load_async_here(false);
             if (front && cp != front) draw_check_note("program front", front->key);
             if (use_front) prog_front_keep(s, types, cp, front_now);
         }
@@ -8661,8 +9011,9 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         // queue advanced, no 6-12 s stall), and the next frame's pick re-validates the variant against the state by then.
         // RX_VK_STOLEN_SKIP=0: drawn at once, as 9c42f5e7 alone
         static const bool stolen_skip = !getenv("RX_VK_STOLEN_SKIP") || atoi(getenv("RX_VK_STOLEN_SKIP")) != 0;
+        const bool stand_in = program_is_stand_in(cp);   // (a read, not a translation: no stolen translation to skip for)
         const bool fresh = wait_for(cp->ready, true);
-        if (stolen_skip && fresh) {
+        if (stolen_skip && fresh && !stand_in) {
             st_pending_skips++;
             st_stolen_skips.fetch_add(1, std::memory_order_relaxed);
             if (st_stolen_skips.load(std::memory_order_relaxed) < 12 ||
@@ -8670,6 +9021,23 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                 logf("vk: a draw waited out its own translation (program %016llx): left out for this frame",
                      (unsigned long long)cp->key);
             return;
+        }
+    }
+    // (Hookshot 53c8fa5a) a cached program's stand-in, its records now read (vk_shader.cpp): the pick again finds the variant read, or
+    // starts its translation as before
+    if (cp->failed && program_is_stand_in(cp)) {
+        {
+            ParLock lk(d.mesh);
+            cp = program_for(s, d.mesh ? ProgramKind::Mesh : ProgramKind::Graphics, types);
+        }
+        if (!cp) SKIP_HERE();
+        if (!cp->ready.load(std::memory_order_acquire)) {
+            if (may_skip_now()) {
+                auto& again = cp->ready;   // (the pick's own program, asked for as above)
+                jobs_demand(again);
+                return void(st_pending_skips++);
+            }
+            wait_for(cp->ready, true);
         }
     }
     if (exposure_log_on() && cp) exposure_note(s, *cp);
@@ -8877,7 +9245,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     // draw has no stride of its own: its entry is NVN's 16 bytes, taken as 8 the first was never copied)
     static const bool mesh_rewrite = getenv("RX_VK_MESH_ARGS") && atoi(getenv("RX_VK_MESH_ARGS")) != 0;   // (sharkiix version: off, as upstream)
     if (mesh_rewrite && d.mesh && d.indirect) {   // (out of the pass: a copy cannot be made in one)
-        const uint32_t n = (uint32_t)std::clamp(d.max, 1, (int)kMeshArgs - 1), stride = d.stride ? (uint32_t)d.stride : 16u;
+        const uint32_t n = (uint32_t)std::clamp(d.max, 1, (int)(kMeshArgs / 2)), stride = d.stride ? (uint32_t)d.stride : 16u;
         BufferRef src = gpu_buffer_bind(d.indirect, (uint64_t)n * stride, false);
         if (!src) SKIP_HERE();
         if (mesh_args_ready()) {
@@ -8980,6 +9348,12 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         FINE_N(FC_BIND_PIPE, 1);
         if (res_log_on()) res_note_pipeline_use(pl);   // (TICK-038)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), last_pipeline = pl;
+        if (p.fallback) {
+            // A static-stride pipeline invalidates the dynamic strides, even with no vertex bindings.
+            // Drop both bind-skip caches; the resolved buffer references themselves are still reusable.
+            last_vb_valid = false;
+            vertex_set.on = false;
+        }
     }
     if (!same_desc || pre_recorded) {   // (after DLAA's commands its pushes are gone: temporal_pre_bloom)
         FINE_SCOPE(FT_BINDDESC);
@@ -10084,12 +10458,26 @@ bool cs_module_drop() {
 }
 std::atomic<int64_t> cs_modules_dropped{0};
 std::atomic<int64_t> cs_cache_hits{0}, cs_cache_misses{0};   // (compute pipelines built in play: in the pipeline cache or not)
+// (FOOT3) The dispatch thread's own builds, where the lazy compute programs are made. Their times say what the pipeline cache's
+// file saved a session: a few ms is the driver serving one from the cache, a compile is not. NVIDIA's feedback bit is not trusted
+// here (it stays clear for what the cache had), so the times are kept as they are, by count over 30 ms and 100 ms.
+std::atomic<int64_t> cs_play_built{0}, cs_play_over30{0}, cs_play_over100{0}, cs_play_max_ms{0}, cs_play_sum_ms{0};
+void cs_play_record(int64_t ms) {
+    cs_play_built++;
+    cs_play_sum_ms += ms;
+    if (ms >= 30) cs_play_over30++;
+    if (ms >= 100) cs_play_over100++;
+    for (int64_t cur = cs_play_max_ms.load(); ms > cur && !cs_play_max_ms.compare_exchange_weak(cur, ms);) {}
+}
 void res_pipeline_counts(size_t* graphics, size_t* used, int64_t* modules_dropped) {
     *graphics = pipelines.size();   // (the replay's map, read for a count only)
     *used = res_pipelines_used();
     *modules_dropped = cs_modules_dropped.load();
-    logf("vk: compute pipelines built in play: %lld from the pipeline cache (or under 30 ms), %lld compiled", (long long)cs_cache_hits.load(),
-         (long long)cs_cache_misses.load());
+    logf("vk: compute pipelines built in play: %lld from the pipeline cache (or under 30 ms), %lld compiled; the dispatch thread's "
+         "%lld in all (mean %.1f ms, %lld over 30 ms, %lld over 100 ms, %lld the longest)",
+         (long long)cs_cache_hits.load(), (long long)cs_cache_misses.load(), (long long)cs_play_built.load(),
+         cs_play_built.load() ? (double)cs_play_sum_ms.load() / cs_play_built.load() : 0.0, (long long)cs_play_over30.load(),
+         (long long)cs_play_over100.load(), (long long)cs_play_max_ms.load());
     if (const int64_t z = null_writes[kNwAddressZero].load(), nb = null_writes[kNwNotBuffer].load(), np = null_writes[kNwNotBound].load(); z + nb + np)
         logf("vk: written storage buffers that resolved to nothing (RX_VK_NULL_WRITE %s): %lld in all, address 0 %lld, not a buffer %lld, pool not bound %lld",
              null_write_on() ? "on: scratch bound" : "off", (long long)(z + nb + np), (long long)z, (long long)nb, (long long)np);
@@ -10994,6 +11382,40 @@ void precompile_finished(Pre* pre) {
              "(RX_VK_PRECOMPILE_SAVE_S=0: not)", build_s,
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
     }
+    // (FOOT2, RX_VK_PCACHE_RELEASE=1, off by default) The driver holds the file's whole data (2.1 GB here) and every pipeline it built
+    // from it in host memory for the session (nvoglv64's arenas: 6 GB of commit, 5.8 GB of it resident in the first minute, 2 GB of it
+    // this cache). The start-up precompile built everything the notes name; what is built in play after this goes into an empty
+    // cache and is saved to a file of its own (FOOT3: mkw_vk_pipelines_play.bin, which the empty cache is created from, so a later
+    // session's play finds those pipelines instead of compiling them; the file the release let go of stays as it was).
+    static const bool release = pcache_release_wanted();
+    if (release && !pre->background && pcache && !pcache_released.load()) {
+        const auto w0 = std::chrono::steady_clock::now();
+        std::unique_lock swap(pcache_swap_mu);   // (FOOT3: no build or save is inside the driver with the old handle now)
+        const double waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+        VkPipelineCache old = pcache;
+        VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        ci.initialDataSize = pcache_play_data.size();   // (FOOT3: what play met last session, a few MB: not the file's 2 GB)
+        ci.pInitialData = pcache_play_data.empty() ? nullptr : pcache_play_data.data();
+        VkPipelineCache fresh = VK_NULL_HANDLE;
+        if (vkCreatePipelineCache(dev.device, &ci, nullptr, &fresh) == VK_SUCCESS) {
+            pcache = fresh;
+            pcache_released.store(true, std::memory_order_release);
+            swap.unlock();   // (no one holds the old handle now: the ones after the swap read the new one)
+            vkDestroyPipelineCache(dev.device, old, nullptr);
+            logf("vk: pipeline cache release: %.1f ms waited for the builds and saves using the old cache", waited_ms);
+            const size_t play_kb = pcache_play_data.size() >> 10;   // (before the buffer goes: the log says what was taken in)
+            pcache_play_data.clear();   // (the driver has its own copy now: a few MB of the heap given back)
+            std::vector<uint8_t>().swap(pcache_play_data);
+            pcache_play_saved_at_s = -1;
+            pcache_built_since_save = 0;   // (the precompile's: they were built into the cache that went; play's debt starts here)
+            logf("vk: pipeline cache released after the precompile (RX_VK_PCACHE_RELEASE): the driver's copy of the file's data is gone; "
+                 "%zu KB of the play file's data taken in, %lld pipelines the precompile did not find in the file",
+                 play_kb, (long long)pcache_new_total.load());
+        }
+    }
+    if (!pre->background)   // (FOOT3: what play starts with, for a comparison of the arms)
+        logf("vk: pipeline cache: %lld pipelines are new to the file when play begins (%zu made in all, %zu graphics by the precompile)",
+             (long long)pcache_new_total.load(), st_pipelines.load(), pre->made.load());
 }
 }  // namespace
 
@@ -11642,6 +12064,45 @@ static void hdr_find_dispatch(const NvnState& s, uint64_t key) {
     if (seen.size() < 64 && seen.insert(key).second) logf("%s", line);
 }
 
+/// (the Volumetric fog row switched off while the game runs) What a fog program would write, cleared in its place: the volume is read
+/// as no haze, not as the last one. The images are the program's written storage images, as dry_mark_written finds them, all in
+/// GENERAL layout; a full barrier before and after the clears, the images marked as the GPU's.
+void fog_clear_images(VkCommandBuffer cmd, NvnState& s, const Program& p) {
+    std::vector<std::pair<Texture*, uint32_t>> images;
+    for (const Stage& st : p.stages)
+        for (const auto& d : st.info.image_descriptors) {
+            if (!d.is_written) continue;
+            const VkImageViewType vt = view_type(d.type);
+            for (uint32_t k = 0; k < d.count; k++) {
+                const uint32_t handle = handle_of(s, st, d, k);
+                Texture* tex = nullptr;
+                uint32_t level = 0;
+                if (!handle || !texture_view_of(handle, vt, ViewUse::Storage, image_format(d.format), &tex, &level) || !tex ||
+                    tex->sparse || !(tex->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || !(tex->aspect & VK_IMAGE_ASPECT_COLOR_BIT))
+                    continue;
+                bool seen = false;
+                for (const auto& i : images) seen = seen || (i.first == tex && i.second == level);
+                if (!seen) images.push_back({tex, level});
+            }
+        }
+    if (images.empty()) return;
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.srcAccessMask = mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1, dep.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    const VkClearColorValue zero{};
+    for (const auto& i : images) {
+        const VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, i.second, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+        vkCmdClearColorImage(cmd, i.first->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &r);
+    }
+    vkCmdPipelineBarrier2(cmd, &dep);
+    for (const auto& i : images) {
+        ParLock lk;
+        texture_written(i.first);   // (the fog volume cleared: the Volumetric fog row Off; no reason: it is no virtual-pool texture)
+    }
+}
 void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     if (par_stats_on) par_stats_draw();
     PROF(PROF_DISPATCH);
@@ -11738,10 +12199,20 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
             }
         }
     }
-    if (lowend_rule::fog_program(cp->key) && !fog_runs()) {   // (the Volumetric fog row Off, or RX_VK_FOG=0: lowend_rule.h)
-        static std::atomic<int> told{0};
-        if (!told++) logf("vk: volumetric fog off (the Volumetric fog row, RX_VK_FOG): its three programs' dispatches left out");
-        return;
+    if (const int fog_idx = lowend_rule::fog_program_index(cp->key); fog_idx >= 0) {   // (the Volumetric fog row, RX_VK_FOG: lowend_rule.h)
+        static std::mutex fog_mu;
+        static lowend_rule::FogGate fog_gate;
+        lowend_rule::FogStep step;
+        {
+            std::lock_guard lk(fog_mu);
+            step = fog_gate.step(fog_runs(), fog_idx);
+        }
+        if (step != lowend_rule::FogStep::Run) {   // (Off: its images cleared for the first dispatches, then the dispatch left out)
+            static std::atomic<int> told{0};
+            if (!told++) logf("vk: volumetric fog off (the Volumetric fog row, RX_VK_FOG): its three programs' dispatches left out");
+            if (step == lowend_rule::FogStep::Clear) fog_clear_images(cmd, s, *cp);
+            return;
+        }
     }
     dclock.key = cp->key;
     texture_watch_prog(cp->key);
@@ -11823,7 +12294,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
                                   (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT)) ||
                                  (pcache_loaded && ms < 30);
                 (hit ? cs_cache_hits : cs_cache_misses)++;
-                if (!hit) pcache_built_since_save++;
+                if (!hit) pcache_built_since_save++, pcache_new_total++;
                 q.compute_state.store(2, std::memory_order_release);
             };
             // (first: a dispatch is a pass over the scene (its light, its exposure), left out while it builds; the mesh fallback's
@@ -11872,13 +12343,14 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
             SKIP_HERE();
         }
         std::atomic_ref<VkPipeline>(p.compute_pipeline).store(built, std::memory_order_release);
-        {
-            const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-            if (ms >= 200) logf("vk: compute pipeline of %016llx: SLOW compile, %lld ms", (unsigned long long)p.key, (long long)ms);
-        }
+        const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (ms >= 200) logf("vk: compute pipeline of %016llx: SLOW compile, %lld ms", (unsigned long long)p.key, (long long)ms);
+        // (FOOT3: how long the dispatch thread's builds took: what the pipeline cache's file saved a later session, or did not)
+        cs_play_record(ms);
         st_pipeline_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
         st_pipelines++;
         pcache_built_since_save++;
+        pcache_new_total++;
         if (cpipe()) cs_module_release(p);   // (TICK-038)
     }
     if (plk.on) par_mutex().unlock(), plk.on = false;
@@ -12055,6 +12527,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
             vkCmdDispatch(cmd, x, y, z);
         }
         last_dispatch_cmd = cmd, last_dispatch_epoch = work_epoch.load(std::memory_order_relaxed);
+        rbearly_after_dispatch(cmd);   // (ORDER2, RX_VK_RB_EARLY: the culling results this dispatch wrote, copied for the CPU's read)
         // (EXPO1, HL_EXPO_GPU) the meter's sums into the engine's ring, for the game's CPU (vk_expo.cpp)
         if ((p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) && meter_out.buffer && meter_out.size >= 16 && !(meter_out.offset & 3))
             expo_record(cmd, meter_out.buffer, meter_out.offset, meter_out.guest);
@@ -12354,12 +12827,127 @@ uint64_t pcache_available_bytes() {
     return UINT64_MAX;
 #endif
 }
+/// (STUT3) The window is closing (MkwVkRenderer::save_caches): the pipeline cache written as the menu's Restart does, on a thread
+/// of its own, and waited for at most budget_ms. A window's close ended the process at once (host/hos_relaunch.c ExitProcess) and the
+/// driver's compiled pipelines of the session were lost unless a save in play had got through RX_VK_PCACHE_PLAY_SAVE's gate (on the
+/// PC 3050 it seldom did: 4.5-4.8 GB free against the 4.6 GB the gate wants); the next start's precompile built them again. The file
+/// is written whole as .tmp and renamed (pcache_save_mapped / the vector path): a save cut by the exit leaves the old file as it was.
+/// RX_VK_EXIT_SAVE=0: nothing written at the close, as before
+int caches_save_at_exit(uint32_t budget_ms) {
+    static const bool off = getenv("RX_VK_EXIT_SAVE") && env_value_off(getenv("RX_VK_EXIT_SAVE"));
+    if (off || !pcache) return 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    try {
+        std::thread([done] {
+            pipeline_cache_save(true);
+            done->store(true, std::memory_order_release);
+        }).detach();
+    } catch (const std::exception&) {
+        return 0;
+    }
+    while (!done->load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(budget_ms))
+        Sleep(5);
+    const bool ok = done->load(std::memory_order_acquire);
+    logf("vk: the window's close: pipeline cache %s in %.0f ms (at most %u ms; RX_VK_EXIT_SAVE=0: not)", ok ? "saved" : "not saved",
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), budget_ms);
+    return ok ? 1 : 0;
+}
+// (FOOT3, RX_VK_PCACHE_RELEASE=1 only) A save of the play file: the cache the release left holds only what play met (a few hundred
+// pipelines, a few MB), so the room the file's own saves in play ask for (twice the cache and kPlaySaveSpareMB more, for a 2 GB
+// fetch) is not what this fetch takes: its own size twice is. Written on a thread of its own, as those are; RX_VK_PCACHE_PLAY_SAVE=0
+// keeps it to the forced saves (Restart now), and force writes it there and then.
+constexpr int64_t kPlayFileSaveMinS = 120;
+constexpr uint64_t kPlayFileSaveSpareMB = 128;
+void pcache_play_save(bool force) {
+    if (!pcache) return;
+    if (!force && pcache_built_since_save.load() < 32) return;
+    static std::atomic<bool> busy{false};
+    int64_t now_s = 0;
+    if (!force) {
+        now_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int64_t last = pcache_play_saved_at_s.load();
+        if (last >= 0 && now_s - last < kPlayFileSaveMinS) return;
+        const uint64_t avail = pcache_available_bytes(), size = pcache_play_known_bytes.load();
+        if (avail < 2 * size + (kPlayFileSaveSpareMB << 20)) {
+            static int64_t told;
+            if (++told <= 4 || told % 32 == 0)
+                logf("vk: play pipeline cache save put off (%llu MB available, %llu MB of play cache: it wants twice that and %llu MB more)",
+                     (unsigned long long)(avail >> 20), (unsigned long long)(size >> 20), (unsigned long long)kPlayFileSaveSpareMB);
+            return;
+        }
+        if (busy.exchange(true)) return;   // (the one under way writes; what was built meanwhile is the next save's)
+        pcache_play_saved_at_s = now_s;
+    } else {
+        while (busy.load()) Sleep(1);
+        busy = true;
+    }
+    const int64_t built = pcache_built_since_save.exchange(0);
+    auto save = [built, force] {
+        struct Done { ~Done() { busy = false; } } done;
+        const auto put_off = [built] {
+            pcache_built_since_save += built;   // (not written: the next save owes them too)
+        };
+        try {
+            size_t n = 0;
+            bool had = true;
+            {
+                PcacheFetch lock(force ? -1 : kFetchPollMs, force);
+                had = lock.held();
+                if (!had || vkGetPipelineCacheData(dev.device, pcache, &n, nullptr) != VK_SUCCESS || !n) return put_off();
+            }
+            if (n == pcache_play_known_bytes.load()) {   // (nothing the file lacks)
+                pcache_play_saved_at_s = std::chrono::duration_cast<std::chrono::seconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch()).count();
+                return;
+            }
+            std::vector<uint8_t> data(n);
+            {
+                PcacheFetch lock(force ? -1 : kFetchPollMs, force);
+                had = lock.held();
+                if (!had || vkGetPipelineCacheData(dev.device, pcache, &n, data.data()) != VK_SUCCESS) return put_off();
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint64_t private_before = pcache_private_mb();
+            const std::string tmp = pcache_play_path + ".tmp";
+            bool ok = false;
+            if (FILE* f = fopen(tmp.c_str(), "wb")) {
+                ok = fwrite(data.data(), 1, n, f) == n;
+                fclose(f);
+                if (ok) ok = MoveFileExA(tmp.c_str(), pcache_play_path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+            }
+            if (!ok) return put_off();
+            pcache_play_known_bytes = n;
+            const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            logf("vk: play pipeline cache saved: %llu MB in %lld ms (process private commit %llu MB before the fetch, %llu MB with its "
+                 "data in hand); %lld pipelines new to it, %lld in all since the start",
+                 (unsigned long long)(n >> 20), (long long)ms, (unsigned long long)private_before,
+                 (unsigned long long)pcache_private_mb(), (long long)built, (long long)pcache_new_total.load());
+        } catch (const std::exception& e) {
+            logf("vk: play pipeline cache save failed: %s", e.what());
+        }
+    };
+    if (force) save();
+    else {
+        try {
+            std::thread(save).detach();
+        } catch (const std::exception& e) {
+            busy = false;
+            pcache_built_since_save += built;
+            logf("vk: could not start play pipeline cache save: %s", e.what());
+        }
+    }
+}
 void pipeline_cache_save(bool force) {
     const bool between = pcache_save_between;
     // (RX_VK_PCACHE_SAVE_ALWAYS=1, for measurements: every save asked in play goes ahead to the gate even with fewer than 32
     // pipelines built since the last one, as play with many new pipelines would have it)
     static const bool always = getenv("RX_VK_PCACHE_SAVE_ALWAYS") && atoi(getenv("RX_VK_PCACHE_SAVE_ALWAYS")) != 0;
-    if (!pcache || (!force && !between && !always && pcache_built_since_save < 32)) return;
+    if (!pcache) return;
+    // (FOOT3) after the release the file is not this cache's: what play builds goes to the play file
+    if (pcache_released.load()) return pcache_play_save(force);
+    if (!force && !between && !always && pcache_built_since_save < 32) return;
     if (!force && !between) {   // (a save asked in play: RX_VK_PCACHE_PLAY_SAVE's gate)
         const int64_t now_s =
             std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -12404,6 +12992,9 @@ void pipeline_cache_save(bool force) {
     }
     auto save = [force, between, built] {
         struct Done { ~Done() { busy = false; } } done;
+        // (FOOT3: the release does not swap the cache under this save; one that comes after it has nothing to write to the main file)
+        const PcacheSwapHold swap;
+        if (pcache_released.load(std::memory_order_acquire)) return;
 #ifdef _WIN32
         // (HeyListen, S8: a save in play runs in Windows' background mode, on its own thread: its disk writes at low I/O
         // priority and the pages it touches, the file's among them, at low memory priority, so that RAM gives them up before
@@ -12486,6 +13077,10 @@ void pipeline_cache_save(bool force) {
 } // namespace mkwvk
 
 namespace mkwvk {
+// (FOOT3) the pipeline cache's count for vk_replay.cpp's log line: what the cache's file did not hold, since the start and since the
+// last save (the play file's, after the release). Out here, not beside their counters: those sit in the file's unnamed namespace
+int64_t pcache_new_since_start() { return pcache_new_total.load(); }
+int64_t pcache_new_since_save() { return pcache_built_since_save.load(); }
 /// (longshot #252) The Intel shader compiles row (Debug tab: side by side) or RX_VK_NO_INTEL_SERIAL=1 over it: Intel's compiler on
 /// Windows is entered by several threads at once, as on every other GPU. Off (the default): one at a time, vk_internal.h IntelDriverGate
 bool intel_compiles_side_by_side() {

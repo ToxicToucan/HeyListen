@@ -42,7 +42,13 @@ inline Config parse(const char* lag, const char* check, const char* wait) {
 
 /// The class of a CPU read: 1 the meter's block (size 0x1040: the game has three such rings and the Market's programs write only one of them,
 /// the others are read all the same; and its 0xc0 companion block), 2 a 0x40 slot, 3 a 0x2000 block, 0 none
-inline int class_of(uint64_t size) { return size == 0x1040 || size == 0xc0 ? 1 : size == 0x40 ? 2 : size == 0x2000 ? 3 : 0; }
+inline int class_of(uint64_t size) {
+    return size == 0x1040 || size == 0xc0 ? 1 : size == 0x40 ? 2 : size == 0x2000 ? 3 : size == 0x3980 ? 4 : 0;
+}
+/// (FLASH2) R4, the 0x3980 culling results (two ranges the game alternates between, 0x113b623000 / 0x113b628000): the lights and the ground fog
+/// of a frame depend on them. Read from guest memory as the replay left it, they were 0, 1 or 2 presents old with the order thread, a
+/// jitter that shows as a one-frame change of the lighting; the ring hands them out at the fixed lag like the other classes
+constexpr uint64_t kMaxCopy = 0x4000;   // the largest range a class stages (R4)
 /// The bytes of the range that are staged and handed back (the CPU reads words 0 and 3 of the meter's block only)
 inline uint64_t copy_bytes(int cls, uint64_t size) { return cls == 1 && size == 0x1040 ? 16 : size; }
 
@@ -59,6 +65,25 @@ inline int pick(const Entry* e, unsigned n, int64_t c, unsigned lag, uint64_t ap
     int best = -1;
     for (unsigned i = 0; i < n; i++)
         if (e[i].seq > applied && e[i].tag + (int64_t)lag <= c && (best < 0 || e[i].seq > e[best].seq)) best = (int)i;
+    return best;
+}
+/// (EXPO3) The steady pick: the oldest tag not handed out yet that is lag frames old (the newest entry of that tag), so that a read that
+/// comes one game frame late (the clock c is the game's present count; a worker thread's read of frame k can run after the main thread's
+/// present of frame k) does not jump over an entry and leave the read after it with nothing new: with the order thread the delivered tags
+/// ran 1 1 2 0 1 1 (a skipped sample, then the same one again), and the picture's brightness stepped after about every third of them.
+/// An entry more than one frame overdue (a stall) is not waited for: the newest one then, as pick()
+inline int pick_steady(const Entry* e, unsigned n, int64_t c, unsigned lag, uint64_t applied) {
+    int tmin = -1, newest_ok = -1;
+    for (unsigned i = 0; i < n; i++) {
+        if (!(e[i].seq > applied && e[i].tag + (int64_t)lag <= c)) continue;
+        if (tmin < 0 || e[i].tag < e[tmin].tag) tmin = (int)i;
+        if (newest_ok < 0 || e[i].seq > e[newest_ok].seq) newest_ok = (int)i;
+    }
+    if (tmin < 0) return -1;
+    if (c - (e[tmin].tag + (int64_t)lag) > 1) return newest_ok;
+    int best = tmin;
+    for (unsigned i = 0; i < n; i++)
+        if (e[i].seq > applied && e[i].tag == e[tmin].tag && e[i].seq > e[best].seq) best = (int)i;
     return best;
 }
 /// The newest entry whatever its tag (for the age statistics), -1 when none

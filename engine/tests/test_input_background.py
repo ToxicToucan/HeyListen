@@ -7,7 +7,8 @@ through a seven-second wall pause, test native-frame boundaries/live offsets/slo
 
 Controllers counted only while the game's window was in front, so a game streamed from a screen of its own (Sunshine
 and Moonlight), or left running behind another window, ignored the pad. The Insert menu's "Controller in background"
-row, or HOS_INPUT_BACKGROUND=1, lets the pads through; the keyboard and mouse stay with the window in front.
+row, or HOS_INPUT_BACKGROUND=1, lets the pads through; the keyboard and mouse stay with the window in front. Behind
+another window as in front, the pads are the Insert menu's while it is open, and after it closed until they are let go.
 
 python -I -B tests/test_input_background.py [--cc gcc]
 """
@@ -22,6 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("foreground", "script-background", "headless", "noactivate", "live-background",
          "no-script-background", "exclusive-foreground", "exclusive-background", "pads-env", "pads-menu", "pads-off",
+         "pads-insert",
          "frame-hold", "live-frame", "reuse-frame", "wall", "zero", "empty")
 
 
@@ -47,7 +49,8 @@ def main():
     read = block(hid, "static void read_input(")
     behind = read[read.index("if (!game_in_front()"):]   # (with or without PR 545's scripted-background test)
     behind = behind[:behind.index("return;") + len("return;")]
-    if "pads_in_background(" not in behind or "pads_read(" not in behind:
+    merge = block(hid, "static void pads_merge(")   # (the pads with the Insert menu's hold, in front and behind alike)
+    if "pads_in_background(" not in behind or "pads_merge(" not in behind or "pads_read(" not in merge:
         raise SystemExit("behind another window the pads are never read")
     if "key(" in behind or "mouse" in behind:
         raise SystemExit("behind another window the keyboard or mouse would reach the game")
@@ -62,9 +65,10 @@ def main():
     constants = block(hid, "enum { B_A") + ";\n" + block(api, "enum { HOS_SW_A") + ";\n"
     constants += block(api, "enum { HOS_KEY_MOVE_UP") + ";\n"   # (the keys-only controls)
     constants += block(api, "enum { HOS_OPT_CHEAT_HEARTS") + ";\n"
-    # (the option ids of rows that are HeyListen's alone, gpu/vk/vk_opt_ids.h: First person's, which the input reads)
+    # (the option ids of rows that are HeyListen's alone, gpu/vk/vk_opt_ids.h: Sprint with L3's and First person's, which the input reads)
     ids = (ROOT / "gpu/vk/vk_opt_ids.h").read_text(encoding="utf-8")
-    constants += "".join(m + "\n" for m in re.findall(r"^#define HL_OPT_\w+\s+\d+", ids, re.M))
+    constants += block(api, "enum { HOS_BIND_PAD") + ";\n"   # (the live input's !bind)
+    constants += "".join(m + "\n" for m in re.findall(r"^#define HL_OPT_(?:SPRINT|FIRST_PERSON)\s+\d+", ids, re.M))
     for name in ("STATE_SIZE", "NPAD_NO1", "ATTR_CONNECTED"):
         matches = re.findall(r"^#define " + name + r"\s+[^\n]+", hid, re.M)
         assert len(matches) == 1, name
@@ -80,10 +84,12 @@ int hos_oot_flight_shortcut_ready(void) { CHECK(!"unexpected cheat readiness que
 void rx_option_set(int id, int value) { (void)id; (void)value; CHECK(!"unexpected cheat option change"); }
 void hos_oot_autoload_input(void) {}
 int64_t hos_oot_play_ns(void) { return 0; }
+static int hos_vcore_away(void) { return 0; }
+static void hos_vcore_back(void) {}
 """
     actual = "\n".join((cheat_state, cheat_spies, block(hid, "static int key("), block(hid, "static int kmap_down("),
         block(hid, "static int game_in_front("), hid[start:end], block(hid, "static void stick_max("),
-        block(hid, "static int pads_in_background("),
+        block(hid, "static int pads_in_background("), block(hid, "static void pads_merge("),
         # (the bound keys' helpers read_input calls: a mouse button counts only while the mouse is captured)
         block(hid, "static int mouse_vk_slot("), re.search(r"^static int mouse_armed\[5\];", hid, re.M).group(0),
         block(hid, "static void mouse_buttons_arm("), block(hid, "static int bound_down("),
@@ -114,7 +120,7 @@ int64_t hos_oot_play_ns(void) { return 0; }
              "-I" + str(folder), str(ROOT / "tests/input_background_test.c"), "-o", str(exe)])
         for case in ((a.case,) if a.case else CASES):
             case_env = dict(env)
-            if case not in ("live-background", "no-script-background", "live-frame", "reuse-frame"):
+            if case not in ("live-background", "no-script-background", "live-frame", "reuse-frame", "pads-insert"):
                 case_env["HOS_INPUT_SCRIPT"] = "0:A+LUP/200"
             if case in ("frame-hold", "live-frame", "reuse-frame"):
                 case_env["HOS_INPUT_FRAME_CLOCK"] = "1"

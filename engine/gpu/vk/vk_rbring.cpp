@@ -5,6 +5,7 @@
 // of it applies to guest memory the newest unapplied entry that is `lag` frames old, without a wait for the GPU (rb_ring.h has the rules).
 // HL_RB_LAG_CHECK=1: the old path runs unchanged and what the ring would have applied is compared with what the game read.
 #include <algorithm>
+#include <thread>   // (FLICK1: the meter pace's sleep)
 #include <chrono>
 #include <cstdio>
 #include <map>
@@ -74,7 +75,7 @@ struct Stats {
     std::atomic<int64_t> chk_new{0}, chk_equal{0}, chk_differ{0}, chk_zero{0}, chk_nonzero{0}, chk_notdone{0}, chk_old{0};
     std::atomic<int64_t> age[4] = {};
     std::atomic<int64_t> got[5] = {};   // (serve mode) the age in frames of the entries handed out: 1, 2, 3, 4, more
-} stats[4];
+} stats[5];
 std::atomic<int64_t> st_staged{0}, st_staged_bytes{0}, st_direct{0};
 std::atomic<int64_t> st_kept_wb{0}, st_retaken{0};   // (EXPO1: written bindings of a tainted range given their write-back; ranges taken over again)
 std::atomic<uint64_t> learned_lo{~0ull}, learned_hi{0};   // (the span of the learned ranges: a written binding outside it is not looked up)
@@ -125,7 +126,7 @@ bool ring_init() {   // (mu held)
 
 // ---- the served-values hash, one row a frame (HL_RB_LAG_LOG=1) ----
 std::mutex hmu;
-struct FrameHash { uint64_t sum = 0, by[4] = {}; uint32_t reads = 0; };
+struct FrameHash { uint64_t sum = 0, by[5] = {}; uint32_t reads = 0; };
 std::map<int64_t, FrameHash> frame_hash;   // frame -> sum of the reads' hashes (and by class), reads
 uint64_t run_hash = 0;
 void hash_add(int64_t frame, int cls, uint64_t h) {
@@ -142,7 +143,12 @@ void hash_add(int64_t frame, int cls, uint64_t h) {
     }
 }
 
-const char* cname(int cls) { return cls == 1 ? "R1" : cls == 2 ? "R2" : "R3"; }
+// (FLASH2) RX_VK_RB_R4=<0|1> (0): the 0x3980 culling results the CPU reads (R4) are served by the ring too, at its fixed lag (3 frames old made the plants pop: off); 0: read as the replay left them, after the order thread's precise wait (RX_VK_ORDER_RB_JOIN=5)
+bool r4_on() {
+    static const bool on = getenv("RX_VK_RB_R4") && atoi(getenv("RX_VK_RB_R4")) != 0;
+    return on;
+}
+const char* cname(int cls) { return cls == 1 ? "R1" : cls == 2 ? "R2" : cls == 3 ? "R3" : "R4"; }
 
 }   // namespace
 
@@ -155,6 +161,11 @@ void rbring_note_read(uint64_t guest, uint64_t size) {
     if (!rb_ring::class_of(size)) return;
     const int cls = rb_ring::class_of(size);
     if (!cls) return;
+    if (cls == 4 && !r4_on()) return;
+    // (EXPO3, HL_RB_CLASSES=<mask> (15: all): bit 0 the meter's blocks R1, bit 1 the 0x40 slots R2, bit 2 the 0x2000 blocks R3; a class left out is
+    // never learned, so its reads take the old path (the waits, the write-backs): an A/B to find which class steps the picture at the 60 limit)
+    static const unsigned classes = getenv("HL_RB_CLASSES") ? (unsigned)strtoul(getenv("HL_RB_CLASSES"), nullptr, 0) : 15u;
+    if (!(classes >> (cls - 1) & 1)) return;
     std::lock_guard lk(mu);
     if (table.size() > 4096) {
         if (meter_log_rows() > 0) logf("vk: rbring: the table of learned ranges cleared (4096 ranges) at frame %lld", (long long)rb_frame_now());
@@ -329,21 +340,95 @@ bool rbring_serves(uint64_t guest, uint64_t size) {
     return served(it->second, settle);   // (a settle set again meanwhile is above the value reached)
 }
 
-// ---- (FLICK1, HeyListen bcd875d04) the meter's 0xc0 companion: the game's own block, not a GPU result ----
-// The game's meter job invalidates that block (the ring learns the read as one of the meter's class) and then fills the whole 0xc0
-// bytes for the GPU; it never reads them. The ring answered the invalidate by writing its staged copy, the GPU's bytes of three
-// frames before, into guest memory; when the job ran past the present's hand-over (order thread), the next frame's capture took
-// those bytes as the game's parameters: the picture one frame brighter. Now such a read writes nothing and no frame waits.
-// RX_VK_RB_C0_KEEP=0: as before (the staged copy is written).
+namespace {
+thread_local RbApplyNote tl_apply_note;   // (FLASH1, HL_METER_TRACE: what this thread's last rbring_apply did)
+}
+RbApplyNote rbring_take_note() {
+    const RbApplyNote n = tl_apply_note;
+    tl_apply_note = RbApplyNote{};
+    return n;
+}
+
+// ---- (FLICK1) the exposure meter's reads before the frame's present ----
+// The game's module job reads the meter's three blocks (0x1040) once a frame and turns them into the frame's exposure and light
+// parameters. With the order thread the game's present is not held by the replay, and when that job runs late (a hitch, a wait of
+// its own) the present is handed over while the job is still reading: the next frame is shown with the whole 3D picture brighter
+// (the HUD is not), the one-frame flash. Proven with HL_METER_DELAY_EVERY=60 HL_METER_DELAY_MS=12 (the frame's first meter read held
+// 12 ms every 60th frame, Kakariko standing still, 180 s): 131 delays, 132 strict flashes, each one frame after a delay; with this
+// wait: 132 delays, 1 flash (before it had learned the frame's reads). Here the hand-over waits, 20 ms at most, for as many meter
+// reads in the frame as the frames before had made by their own hand-over (the least of the last 16): a frame whose job is on time
+// waits for nothing (one wait in about 3600 presents, about 2 ms, in Kakariko). With the order thread only (without it the replay
+// holds the present). RX_VK_ORDER_METER_PACE_MS=<ms> (0, off: a fallback since the 0xc0 companion is kept, below; 20 was the first fix).
+// ---- (FLICK1) the meter's 0xc0 companion: the game's own block, not a GPU result ----
+// The flash's data, found by a diff of the captured pages around each forced late job (HL_METER_DELAY_EVERY): page 0x11371e7000,
+// words +0xf30..+0xf54, the meter's 0xc0 companion block, made one-frame non-zero floats where the game keeps zeros. The game's
+// meter job invalidates that block (the ring learns the read as one of the meter's class) and then fills the whole 0xc0 bytes for
+// the GPU; it never reads them. The ring answered the invalidate by writing its staged copy, the GPU's bytes of three frames before,
+// into guest memory; the job's own fill then wrote over them. When the job ran past the present's hand-over, the next frame's
+// capture took the page between the two: the GPU read its own old floats as the game's parameters, the picture one frame brighter.
+// Now such a read writes nothing: guest memory keeps the game's last complete block (the previous frame's, when the job is late),
+// and no frame waits. Forced late job, Kakariko standing still, order thread on, no pacing: 65 delays, 0 strict flashes (132 of 131
+// before). RX_VK_RB_C0_KEEP=0: as before (the staged copy is written).
 bool rb_c0_keep() {
     static const bool v = !getenv("RX_VK_RB_C0_KEEP") || atoi(getenv("RX_VK_RB_C0_KEEP")) != 0;
     return v;
+}
+std::atomic<int64_t> mp_c{-1}, mp_n{0};
+void meter_read_note(int64_t c) {
+    int64_t cur = mp_c.load(std::memory_order_acquire);
+    if (c > cur) {
+        if (mp_c.compare_exchange_strong(cur, c, std::memory_order_acq_rel)) {
+            mp_n.store(1, std::memory_order_release);
+            return;
+        }
+    }
+    if (mp_c.load(std::memory_order_acquire) == c) mp_n.fetch_add(1, std::memory_order_acq_rel);
+}
+void rbring_meter_pace(int64_t clock) {
+    static const int ms = getenv("RX_VK_ORDER_METER_PACE_MS") ? atoi(getenv("RX_VK_ORDER_METER_PACE_MS")) : 0;
+    if (ms <= 0) return;
+    static int64_t hist[16], hi = 0, waits = 0, timeouts = 0, wait_ns = 0, ticks = 0;
+    auto seen = [&] { return mp_c.load(std::memory_order_acquire) == clock ? mp_n.load(std::memory_order_acquire) : 0; };
+    int64_t expect = INT64_MAX;
+    for (int i = 0; i < 16; i++) expect = std::min(expect, hist[i]);
+    if (hi < 16) expect = 0;   // (learning)
+    int64_t n = seen();
+    if (expect > 0 && n < expect) {
+        const auto t0 = std::chrono::steady_clock::now();
+        waits++;
+        while ((n = seen()) < expect) {
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(ms)) {
+                timeouts++;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+    hist[hi++ % 16] = n;
+    if (++ticks % 3600 == 0) {
+        logf("vk: meter pace (FLICK1, 3600 presents): %lld waited for the frame's meter reads (%.3f ms each), %lld gave up after %d ms; reads by a "
+             "present now %lld", (long long)waits, waits ? wait_ns / 1e6 / waits : 0.0, (long long)timeouts, ms, (long long)expect);
+        waits = timeouts = wait_ns = 0;
+    }
 }
 /// The read of a served range: the newest unapplied entry `lag` frames old into guest memory
 void rbring_apply(uint64_t gpu, uint64_t size) {
     const uint64_t guest = host->gpu_guest(gpu);
     const int64_t c = rb_frame_now();
+    if (size == 0x1040) {   // (FLICK1, a test: HL_METER_DELAY_EVERY=<frames> HL_METER_DELAY_MS=<ms> (10): the frame's first meter read held that long, every n-th frame)
+        static const int64_t every = getenv("HL_METER_DELAY_EVERY") ? atoll(getenv("HL_METER_DELAY_EVERY")) : 0;
+        static const int dms = getenv("HL_METER_DELAY_MS") ? atoi(getenv("HL_METER_DELAY_MS")) : 10;
+        static std::atomic<int64_t> last{-1};
+        if (every > 0 && c % every == 0 && last.exchange(c) != c) {
+            logf("vk: meter delay at f %lld (present %lld): %d ms", (long long)c, (long long)presents_now, dms);
+            std::this_thread::sleep_for(std::chrono::milliseconds(dms));
+        }
+    }
+    if (size == 0x1040) meter_read_note(c);   // (FLICK1)
     if (size == 0xc0 && rb_c0_keep()) return;   // (FLICK1: the meter's 0xc0 companion is the game's own block: guest memory keeps it)
+    tl_apply_note = RbApplyNote{};
+    tl_apply_note.c = c;
     rb_wait_staged(c, config().lag);   // (frames in flight: the replay stages a frame's entries before it shows it)
     rb_ring::Entry e;
     int cls;
@@ -355,7 +440,9 @@ void rbring_apply(uint64_t gpu, uint64_t size) {
         Addr& a = it->second;
         cls = a.cls;
         total = arena_total;
-        const int k = rb_ring::pick(a.ents, a.n, c, config().lag, a.applied);
+        // (EXPO3, HL_RB_PICK=0: the newest eligible entry as before) the steady pick: no sample is jumped over by a read one frame late
+        static const bool steady = !getenv("HL_RB_PICK") || atoi(getenv("HL_RB_PICK")) != 0;
+        const int k = steady ? rb_ring::pick_steady(a.ents, a.n, c, config().lag, a.applied) : rb_ring::pick(a.ents, a.n, c, config().lag, a.applied);
         stats[cls].reads++;
         if (k < 0) {
             // (PIPE2) the exposure meter's block: the game reads and zeroes it, so a read with no new entry finds the game's own
@@ -369,11 +456,13 @@ void rbring_apply(uint64_t gpu, uint64_t size) {
                     if (a.ents[i].seq == a.applied) { again = (int)i; break; }
             if (again < 0) {
                 stats[cls].none++;
+                tl_apply_note.kind = 3;
                 hash_add(c, cls, rb_ring::hash_read(cls, guest, nullptr, 0));
                 return;
             }
             stats[cls].again++;
             e = a.ents[again];
+            tl_apply_note.kind = 2;
         } else {
             e = a.ents[k];
         }
@@ -384,13 +473,16 @@ void rbring_apply(uint64_t gpu, uint64_t size) {
         stats[cls].waited++;
         if (!rbring_wait_value(e.value, config().wait_ms)) {
             stats[cls].late++;
+            tl_apply_note.kind = 4, tl_apply_note.tag = e.tag, tl_apply_note.value = e.value;
             return;
         }
     }
-    uint8_t buf[0x2000];
+    uint8_t buf[rb_ring::kMaxCopy];
     std::memcpy(buf, ring_map + e.at, n);
     host->gpu_write(gpu, buf, n);
     stats[cls].applied++;
+    if (!tl_apply_note.kind) tl_apply_note.kind = 1;
+    tl_apply_note.tag = e.tag, tl_apply_note.value = e.value;
     stats[cls].got[std::min<int64_t>(4, std::max<int64_t>(1, c - e.tag)) - 1]++;
     {
         std::lock_guard lk(mu);
@@ -435,7 +527,7 @@ void rbring_check(uint64_t gpu, uint64_t size) {
     st.reads++;
     if (age >= 0) st.age[age]++;
     const uint64_t n = rb_ring::copy_bytes(cls, size);
-    uint8_t waited[0x2000];
+    uint8_t waited[rb_ring::kMaxCopy];
     host->gpu_read(gpu, waited, n);
     hash_add(c, cls, rb_ring::hash_read(cls, guest, waited, n));   // (HL_RB_LAG_LOG=1: what the old path's waits gave the game, as the control of the ring's hashes)
     if (have) {

@@ -28,7 +28,7 @@ int main() {
     CHECK(parse("0", nullptr, nullptr).lag == 0);   // (0 turns the ring off: the old waiting path)
     CHECK(parse("2", "1", "5").lag == 2 && parse("2", "1", "5").check && parse("2", "1", "5").wait_ms == 5.0);
     CHECK(parse("99", "0", nullptr).lag == kMaxLag && !parse("99", "0", nullptr).check && parse("-3", nullptr, nullptr).lag == 0);
-    CHECK(class_of(0x40) == 2 && class_of(0x2000) == 3 && class_of(0x1040) == 1 && class_of(0xc0) == 1 && class_of(0x80) == 0 && class_of(0) == 0);
+    CHECK(class_of(0x40) == 2 && class_of(0x2000) == 3 && class_of(0x1040) == 1 && class_of(0xc0) == 1 && class_of(0x3980) == 4 && class_of(0x80) == 0 && class_of(0) == 0);
     CHECK(copy_bytes(1, 0x1040) == 16 && copy_bytes(1, 0xc0) == 0xc0 && copy_bytes(2, 0x40) == 0x40 && copy_bytes(3, 0x2000) == 0x2000);
     Entry e[kMaxEntries];
     unsigned n = 0;
@@ -41,6 +41,11 @@ int main() {
     CHECK(pick(e, n, 6, 2, 0) < 0);           // nothing 2 frames old yet
     CHECK(pick(e, n, 8, 1, 0) == 2);
     CHECK(pick(e, n, 8, 1, 3) < 0 && pick(e, n, 8, 1, 2) == 2 && pick(e, n, 7, 2, 1) < 0);   // applied ones are not handed out again
+    // (EXPO3) the steady pick: the oldest tag not handed out yet that is lag old, the newest only when it is more than a frame overdue
+    CHECK(pick_steady(e, n, 7, 2, 0) == 0 && pick_steady(e, n, 6, 2, 0) < 0);   // tags 5, 6, 7 (seq 1, 2, 3)
+    CHECK(pick_steady(e, n, 8, 2, 0) == 0);                                      // a read one frame late takes the oldest, not the newest (pick: 1)
+    CHECK(pick_steady(e, n, 8, 2, 1) == 1 && pick_steady(e, n, 8, 2, 2) < 0);    // applied ones are not handed out again
+    CHECK(pick_steady(e, n, 9, 2, 0) == 2);                                      // two frames overdue: the newest, as pick
     CHECK(newest(e, n) == 2);
     for (uint64_t s = 4; s <= 12; s++) push(e, n, Entry{s, (int64_t)s + 4, 0, 0, 0});
     CHECK(n == kMaxEntries);
@@ -108,8 +113,9 @@ def main():
     rp = (ROOT / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
     inv = rp[rp.index("void invalidate(uint64_t gpu, uint64_t size) {"):]
     assert "rbring_serves(host->gpu_guest(gpu), size)" in inv, "the serve decision is missing"
-    assert "if (size && !expo_skip && !ring_serve) {" in inv, "the old wait is not skipped for a served range only"
-    assert inv.index("if (ring_serve) rbring_apply(gpu, size);") > inv.index("if (size && !expo_skip && !ring_serve) {"), "the answer comes before the wait's place"
+    assert "const bool skip_old = ring_serve || early_served;" in inv, "a ring-served read is not one that skips the old waits"
+    assert "if (size && !expo_skip && !skip_old) {" in inv, "the old wait is not skipped for a served range only"
+    assert inv.index("if (ring_serve) rbring_apply(gpu, size);") > inv.index("if (size && !expo_skip && !skip_old) {"), "the answer comes before the wait's place"
     assert "rbring_check(gpu, size)" in inv, "the check is not called"
     mem = (ROOT / "gpu/vk/vk_memory.cpp").read_text(encoding="utf-8")
     assert "!rbring_stage_bind(guest, size, p->mirror, off, lists().rb))\n            lists().writebacks.push_back" in mem, "a staged binding still queues its write-back"

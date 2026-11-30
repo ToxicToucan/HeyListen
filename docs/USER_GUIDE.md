@@ -55,6 +55,8 @@ the **Open menu** row takes one gamepad button, or two pressed together (L3 + R3
 the ways above keep working. A combination held does not reach the game. When a controller is opened the game's log
 (`hookshot_log.txt`) says what it is and which buttons open the menu. Frame generation is off by default.
 
+**Controls → Sprint with L3** (off by default) makes a press of the left stick (L3) run Link with the game's own fast run. **Hold** runs while L3 is held; **Toggle** starts the run with one click of L3, keeps it going without holding, and ends it when the left stick is back at rest or when L3 is clicked again.
+
 ### Graphics: Upscaler, Render resolution and frame generation
 
 The Graphics tab has these rows together, in this order (the Quality preset, Fullscreen and GPU device first, the picture's output
@@ -76,7 +78,7 @@ and window settings after):
 4. **Frame generation by**: who makes the made frames: **Built-in / AMD FSR 3.1** (the game's own interpolation, and AMD FSR 3.1's at 2x
    where it runs), **NVIDIA DLSS FG** (RTX 40 and newer, with a temporal upscaler, DLSS or FSR 4, and NVIDIA's runtime files) or
    **AMD FSR 3.1 FG**, or, on a Radeon RX 9000 only, **AMD FSR 4 FG** (2x; the row offers it only where AMD's own runtime says it runs;
-   not tested on real hardware yet; AMD's `amd_fidelityfx_framegeneration_vk.dll` goes beside the other two AMD files). In
+   not tested on real hardware yet; AMD's `amd_fidelityfx_framegeneration_vk.dll` goes beside the other two AMD files, and the Builder's **AMD FSR 4** tick fetches it with them: a game built with that tick before this file was added shows **Get the file** in the Builder, which downloads it without building the game again). In
    `hookshot_options.ini` it is `frame_generation_by` (0, 1, 2, 3).
 5. **Frame generation**, directly under it: Off, Auto and 2x to 8x, but only what the mode above makes. **NVIDIA DLSS FG** goes up to
    what NVIDIA's runtime makes on your GPU (**6x on an RTX 50, 2x on an RTX 40**) and has no Auto. **AMD FSR 3.1 FG** makes 2x only.
@@ -104,6 +106,34 @@ the Frame rate limit says, and the frames shown are that rate times the multipli
 shows 144. Frame generation gets an even rate to work from, with Auto too (it fills up to your display's refresh from the base). The
 Frame rate limit then holds nothing back, and the FPS counter's **Frame limit** line says `144 fps (game 48 x 3)`. With Frame
 generation Off it does what the Frame rate limit does with the same number. Needs Game speed on Real time.
+
+### Lowest quality preset (weak integrated GPU)
+
+The Graphics tab's **Quality preset** row has an entry before Minimum (4GB): **Lowest (integrated GPU)**. It sets Render resolution to 33%
+(at once), Volumetric fog to Off and the Handheld profile to On (a smaller scene with lower shadow and fog detail; both from the next
+start, and the menu asks to restart for them), plus what Minimum sets: the Lanczos window filter, Sharpness 30%, the frame pacing, Game
+speed on Real time and the smallest memory limits. Every preset sets the Volumetric fog too (On, except Lowest), so choosing another preset after Lowest
+puts the fog and the Handheld profile back as that preset says (from the next start); nothing else is remembered.
+
+On an integrated GPU the game also chooses it by itself, once: after 15 seconds of play it times the frames of the next 10 seconds (the
+title and the load screens do not count). Under 20 frames a second at your own settings (a Ryzen 7 5700U's Vega 8 runs 11 to 13) it
+selects the preset and says so in the log (`turned to Lowest (integrated GPU)`); at 20 or more (a Steam Deck, a ROG Ally, a Radeon 780M)
+it leaves everything as it is and never asks again (`lowend_rule=1`). It does not ask if you had set the Quality preset, Render
+resolution, Volumetric fog, the Handheld profile, the Window scaling filter, Sharpness, the frame pacing or Game speed yourself. A
+discrete GPU is never asked. `HL_LOWEND=0` stops it, `HL_LOWEND=1` chooses the preset for one run, `HL_LOWEND_FPS=<n>` changes the 20.
+
+An options file from a build that had the separate **Low-end settings** row On (`lowend_settings=1`) reads as this preset, its rows as
+they were saved; the old `lowend_settings` and `lowend_prev_*` lines go at the next save. The preset list gained an entry, so the saved
+`quality_preset` numbers moved up by one (`options_version=4`); a file from before that is moved once when it is read.
+
+### FPS counter: 1% low and 0.1% low
+
+The full FPS counter (F10 until the panel shows) has two lines under its graph, **1% low** and **0.1% low**, in frames a second, the
+way the benchmark counts them: 1000 over the mean frame time of the slowest 1% (0.1%) of the frames of the window, at least one frame.
+A stall counts for its length, not as one frame in a hundred. The window is the last 10 seconds or the last 1000 frames, whichever is
+longer, and the lines read `-` until 100 frames are in. With frame generation on they count the frames shown, the made ones too, as
+the counter's own rate does (the lines then say "shown frames"). The compact FPS box has no such lines, and nothing is computed while
+the counter is off or compact.
 
 ### HDR
 
@@ -149,7 +179,9 @@ not replace the builder: it runs it for you, with no window.
    more) are on the game's page in RecompLauncher; they change `hookshot_options.ini` in the game folder, the same file the
    in-game menu (Insert or F1) saves. On a screen that is not 16:9 (an ultrawide, 4:3, 16:10), set **Ultrawide** to the
    screen's shape: the HUD keeps its 16:9 size, its corners at the screen's edges, and the in-game menu's **HUD layout** row
-   (Graphics) puts it back in the middle 16:9, either in RecompLauncher or in the game. Your saves are in the game folder's
+   (Graphics) puts it back in the middle 16:9, either in RecompLauncher or in the game. Two Graphics rows apply at once, in
+   play, with no restart: **Handheld profile** (the game is told the console was undocked or docked, as a real one tells it; the
+   size of its picture, set at the start, follows after a restart) and **Volumetric fog**. Your saves are in the game folder's
    `user\save` (Windows) or `~/.local/share/heylisten/save` (Linux), and the launcher backs them up.
 
 The game is made in the `HeyListen` folder inside the folder RecompLauncher installed HeyListen in (the install folder is
@@ -227,6 +259,13 @@ on CachyOS with a Radeon RX 9070 XT (Mesa's RADV driver). Expect problems and re
   `echo 1024 | sudo tee /sys/module/udmabuf/parameters/size_limit_mb` before you start the game, or for good with a file
   `/etc/modprobe.d/udmabuf.conf` holding the line `options udmabuf size_limit_mb=1024` (then reboot). The log then says
   `dma-bufs of at most 1024 MB`.
+- **Short stutters of 20 to 60 ms while walking in Hyrule Field** (reported on a Core Ultra 9 and an RTX 5070 Ti laptop): the game's memory is a
+  shared-memory file, and where the kernel gives that file only 4 KB pages (the default of most distributions) loading
+  and map changes cause hundreds of thousands of page faults. One player cut them about 30 times, and the frames over
+  22 ms from 15 to 35 per 5 seconds to 44 in a whole session, by letting the kernel use 64 KB pages for shared memory:
+  `echo within_size | sudo tee /sys/kernel/mm/transparent_hugepage/hugepages-64kB/shmem_enabled` before you start the game
+  (it lasts until the next reboot; the file exists on kernels with multi-size transparent huge pages, 6.8 or newer, and
+  `cat` shows the current setting in square brackets). One report, one machine.
 - **Stutter**: programs that use a lot of CPU or GPU while you play (a local AI model, a big compile) make the game
   stutter much more than on a quiet PC.
 - **Building it yourself** instead of using the AppImage: `engine/CONTRIBUTING.md` (Linux) has the tools to install
@@ -297,12 +336,104 @@ has no window style to change there).
 
 ## Mods
 
-File mods work as in Hookshot: put them in a `mods` folder in the game folder, beside `HeyListen.exe`, in the layout
-emulators use: `mods\<name>\romfs\...` holds files that replace or add to the game's own. A folder whose name starts with
-`-` or `_` is off; when two mods have the same file, the folder whose name sorts last wins (name them `01-...`, `02-...`).
-Nothing is rebuilt: the game reads them at its next start, and `hookshot_log.txt` names each mod and the files read from it.
-A mod that makes files bigger must ship the game's resource size table with its entries grown; the details are in
-`engine/readme.md` (Mods).
+HeyListen has a mod manager **inside the game**: press **Insert** (or your pad's menu button) and open the **Mods** tab. Its **Installed**
+view lists the mods in your game folder's `mods` folder and lets you switch each one on or off, put them in order, read their notes and
+remove them; its **Search GameBanana** view shows the mods other people made for this game and installs one with a press. A change is
+applied the next time the game starts (the tab says **Restart the game to apply**); a code mod also needs the game built again from the
+launcher (the link **Mods: rebuild the game with code mods (exeFS)...** under Play). Nothing of the manager runs until the tab is opened,
+and nothing is asked of gamebanana.com before the Search view is opened. The sections below describe the same rows and rules; where they
+say "page" or "tab", read the two views of the game's Mods tab.
+
+### The Installed tab
+
+- **A row per mod**: its name, its kind (RomFS: files that replace the game's own, read when the game starts; code (exeFS): patches that need
+  the game built again), its version and author when the mod says them, and its size. **Read me** shows the mod's read-me as plain text.
+- **The switch** turns a mod on or off. Off means the folder's name starts with `-`, the same rule as always, so a mod you switched off by
+  hand and one you switched off here are the same thing.
+- **Up and Down** set the order. When two mods have the same file, the one lower in the list wins. The order is kept in `mods\mods.json`,
+  and the manager also writes `mods\load_order.txt` (one mod name per line, the last one wins), which is what the game reads. A mod that is
+  in neither (a folder you put there by hand) comes before the others, in the order of its name, as it always did. A game folder with no
+  `mods.json` and no `load_order.txt` behaves exactly as before: the folder whose name sorts last wins.
+- **Conflicts** are written on the rows: two mods that replace the same file (and which one wins), or two code mods that write the same byte of
+  the game's code differently (the build refuses that, so the manager says it before you rebuild).
+- **Remove** moves the mod to `mods\.removed` in your game folder. Nothing is deleted: put the folder back to undo it.
+- **Install from a file...** takes a `.zip` (or a folder) and unpacks it into `mods\<name>\`. See "What is checked" below.
+- **A banner** says when the code mods that are on differ from the ones the game was built with. A game that has code mods has to be built again
+  for them to count: the banner's button starts the same rebuild as the old link did (about 15 minutes on a fast PC), after you confirm.
+
+### Browse GameBanana
+
+The **Browse GameBanana** tab shows the library of this game on [GameBanana](https://gamebanana.com/games/26242): search by name, sort, a
+category list, pages, and for each mod its picture, author, category, version, likes and last update. **Details** shows the author's
+description and licence (as plain text), the credits, a link to the mod's page, and the mod's **files**: a mod often has several (variants:
+choose one), each with its label, size and date, and an **Install** button. **Installed** and **Update available** marks tell what you
+have; **Check for updates** looks at the mods you installed from GameBanana.
+
+These are other people's works, hosted by GameBanana and shared under their authors' own licences: the credit to the author and the link
+to their page are always shown, and **HeyListen and its releases hold no mod file**. The tab only lists what GameBanana publishes and, when
+you press Install on one file, downloads that file from GameBanana.
+
+- **What is sent**: ordinary requests to GameBanana's public API (one at a time, with the plain name `HeyListen-ModManager/<version>`, no
+  cookie, no identifier of you, no telemetry). GameBanana sees your IP address, as any website does when you visit it. Answers are kept for ten
+  minutes in `mods\.cache`, and pictures are fetched only for the rows on screen. Nothing is asked of GameBanana until you open the tab, and
+  the Installed tab works with no network at all.
+- **What is checked before a file is unpacked**: the mod is not in the trash, withheld or private and is for this game; GameBanana's own
+  analysis and virus scan of that file are finished and clean; the file is a `.zip` (for anything else the page says to open the mod's page and
+  install it by hand); the download address is `https://` on `gamebanana.com` or one of its subdomains, and every redirect is checked too (a
+  redirect to another site stops the install); the download is cut off if it is bigger than the size GameBanana gives; then its size and its
+  **MD5** must be the ones GameBanana lists. Be clear about what MD5 is worth here: it catches a damaged or swapped download; the trust
+  comes from the `https` link to GameBanana, not from the MD5, which an attacker who could change the page could change too.
+- **Mods with a content rating** are hidden unless you turn them on in `mods\mods.json` (`"gamebanana": {"adult": true}`).
+- **The author's text is never shown as a web page**: tags are removed, nothing in it is followed, and **Open the page on GameBanana** opens
+  the mod's `gamebanana.com` page in your own browser only.
+
+### What is checked when a mod is installed (from a file or from GameBanana)
+
+The archive is treated as hostile. It is unpacked only into `mods\<name>\`, and the whole install is refused, with nothing left on disk, if any
+entry has an absolute path, a drive letter, `..`, a Windows device name (`CON`, `NUL`, ...), a stream or other forbidden character, a name that
+differs from another only by its case, if it holds a link, a device file or a password-protected entry, if it is a zip bomb (more than 20 000
+files, more than 2 GB for the archive or what it unpacks to, one file over 1 GB, or something packed more than 2000 times smaller; all but the last are
+settings in `mods\mods.json`, `"limits"`), or if it has no `romfs` or `exefs` folder (a mod is `<name>\romfs\...` or `<name>\exefs\...`, also
+under one or two leading folders, `contents\<16 hex digits>\...` and `atmosphere\contents\<16 hex digits>\...`). Only RomFS files, and
+`.ips` / `.pchtxt` patches in `exefs`, are installed; the author's `mod.json`, `mod.toml` and read-me stay with the mod, other files
+are left out. A program or script (`.exe`, `.bat`, `.ps1`, ...) in a mod is **not** installed. Nothing in the archive is ever run. Where the
+mod came from is written in `.heylisten.json` in its folder; the author's own `mod.json` is never touched.
+
+### What HeyListen can and cannot load
+
+- **RomFS mods work at run time**: the game reads them when it starts, no rebuild. `hookshot_log.txt` names each mod and the files read from it.
+  A mod that makes files bigger must ship the game's resource size table with its entries grown; the details are in `engine/readme.md` (Mods).
+- **Code mods need a rebuild**: the game is translated to PC code, so `.ips` and `.pchtxt` patches are applied by the builder (see below).
+- **A mod that adds a code module (`subsdk1` to `subsdk9`) is checked before it is installed.** Most of them (made with exlaunch or Skyline) hook the
+  game while it runs by rewriting its instructions in memory, and a translated game has no such instructions to rewrite: they cannot work. One
+  family can (see "Mods with an added module" below). The manager asks the builder's checker (it reads the module and its patch, and never runs them)
+  against the copy of the game's code your game folder keeps (`.hookshot_exefs`), and:
+  - **a module of the supported family** is installed like any code mod: it is on, the **Rebuild** banner appears and the install says "this mod adds
+    a code module of the supported kind";
+  - **any other** is refused, with the checker's reason in one sentence ("this mod adds a code module (subsdk7) that cannot be built into the game:
+    ..."), and what the mod says it requires; nothing is installed. A file you install by hand with `--force` (command line) is kept with a warning;
+  - **no copy of the game's code in the game folder** (a folder not built by a recent builder): the mod is installed **off**, with "cannot be checked
+    here: the game folder keeps no copy of the game's code; install it and the builder will check it at the rebuild".
+  Each row of the Installed list says which case a mod is in. If the checker is not part of your installation, the manager falls back to refusing
+  every such mod.
+
+### Mods by hand, as before
+
+The folder way still works and the manager reads it: put a mod in a `mods` folder in the game folder, beside `HeyListen.exe`, in the layout
+emulators use: `mods\<name>\romfs\...` holds files that replace or add to the game's own. A folder whose name starts with `-` or `_` is off.
+When two mods have the same file, the folder whose name sorts last wins (name them `01-...`, `02-...`), unless `mods\load_order.txt` says
+otherwise. Nothing is rebuilt: the game reads them at its next start.
+
+### The command line (for scripts; the game's Mods tab runs it too)
+
+The game's Mods tab runs one program, `mods.py` (`tools\modmgr\mods.py` in a release, `engine/builder/py/hookshot_builder/mods.py` in the
+source). Start it as a **file**, with the Python of the build tools, and pass every name as an argument (never inside a command string):
+`python -I -B mods.py <command> [arguments] --game <game folder>`. (`python -m hookshot_builder.mods` works only without `-I`, from
+`engine/builder/py`.) It prints one JSON object: `{"ok": true, ...}` or `{"ok": false, "error": "..."}`. Commands: `status` (the Installed view in one answer), `state-id`, `list`, `enable <name>`,
+`disable <name>`, `order <names...>` (lowest priority first), `move <name> up|down`, `remove <name>`, `install <zip or folder> [--name N]
+[--replace] [--off] [--force]`, `readme <name>`, `needs-rebuild`, and `gb list|categories|show <id>|install <id> [--file ID] [--variant
+NAME]|updates|picture <url>` (`--file auto` picks the newest installable file). Options for a menu that draws its own text: `--ascii`, `--charset`,
+`--maxlen`; `--progress` writes progress lines on stderr. The full contract, key by key, is in `docs/mod-manager-cli.md`.
 
 ### Code mods (exeFS)
 
@@ -310,25 +441,40 @@ Code patches (`.ips`, `.pchtxt`) change the game's own instructions. The game's 
 is built, so the **builder** applies them, before the translation, and the game has to be built again for them to count.
 Nothing is read from them when the game starts.
 
-1. Put the mod in `mods\<name>\exefs\` of the game folder: an `.ips` file named after the module's build id
-   (`<build id>.ips`, as Atmosphere reads it) or a `.pchtxt` file (any name; it names its build id on its `@nsobid-` line).
+1. Put the mod in `mods\<name>\exefs\` of the game folder (or install it with the **Mods** page): an `.ips` file named after the module's
+   build id (`<build id>.ips`, as Atmosphere reads it) or a `.pchtxt` file (any name; it names its build id on its `@nsobid-` line).
    Only mods made for this game's build are accepted: a patch for another version stops the build with the mod's name.
-2. Open the builder. On the game folder's start page choose **Code mods (exeFS)**: it lists the mods it found with their
-   patches and what each applies to, tells the risks and how long the rebuild takes, and rebuilds the game when you confirm.
-   (When you build the game the first time, tick **Code mods (exeFS)** on the options page instead.) The choice stays with
-   the game folder: an update of the game applies the mods again. To take a code mod out, put `-` before its folder's name
-   (or delete it) and rebuild with the option on, or rebuild with it off.
+2. Open the **Mods** page: a banner says when a rebuild is needed, tells the risks and how long the rebuild takes, and rebuilds the game when
+   you confirm. (When you build the game the first time, tick **Code mods (exeFS)** on the options page instead.) The choice stays with
+   the game folder: an update of the game applies the mods again. To take a code mod out, switch it off (a `-` before its folder's name)
+   or remove it, and rebuild.
 3. Start the game. `hookshot_log.txt` says which functions a code mod left to the translated code.
 
-A game that is already built shows only **Play** (and **Update** when a new version exists) as buttons; the way to build it again with code mods is the 
-link **Mods: rebuild the game with code mods (exeFS)...** under them. The build log says, mod by mod, which files were applied and which were not used.
+The build log says, mod by mod, which files were applied and which were not used.
 
 What to expect:
 
-- **Only `.ips` and `.pchtxt` patches are applied.** A mod that comes with a `subsdk` file (`subsdk4`, `subsdk7`, ...; made with exlaunch or Skyline) 
-  is a second program that hooks the game while it runs, by rewriting the game's instructions in memory. A translated game has no such instructions 
-  to rewrite, so these mods cannot work, and the builder lists the file as "NOT USED" with the reason. The small `.ips` patch such a mod also ships 
-  is applied, but it is usually only the hook into the subsdk, so it does nothing useful. `main.npdm` is not read either.
+- **Only `.ips` and `.pchtxt` patches are applied.** `main.npdm` is not read either.
+- **Mods with an added module (`subsdk1` to `subsdk9`): one family works, the others cannot.** Such a mod ships a small second
+  program beside its `.ips`. The builder reads that program (it never runs it to find out) and decides:
+  - **Works**: a module that rewrites nothing. Its `.ips` turns one or two of the game's instructions into calls to small
+    bridges, and the module only puts the addresses of its own functions where those bridges look, then calls the game's
+    functions. The builder translates the module with the game, places it after the game's own modules (nothing of the game
+    moves), runs its start code once before the game starts, as the console does, and the game must be rebuilt for it (with
+    the mod off, rebuild again to go back). The *Always-On Rupee Counter* is of this family and was seen working; the *HUD of Time* clock is too (it builds, runs and
+    draws its plate), but its digits did not show in our tests.
+    The module's messages appear in `hookshot_log.txt` as `debug:` lines. Such modules are often written by hand and do
+    not follow the usual rules for registers across calls, so their functions are translated without the register
+    speed-up the game's own code gets (registers kept in memory); they are small and run little, so the game's speed
+    does not change.
+  - **Cannot work**: a module made with exlaunch, Skyline or a loader built on them, which hooks the game by rewriting its
+    instructions in memory while it runs (a translated game has no such instructions to rewrite); a module that needs another
+    module to load it (a "core"; it names symbols that module provides); one that maps or protects memory, or makes code at run
+    time; one whose jumps the builder cannot follow to a known place. The builder refuses the mod with the reason in one plain
+    sentence, and the build stops until it is turned off (put `-` before its folder's name).
+  - Two mods that ship the same `subsdkN` name can both be on when both work: the second takes a free number at build time.
+    Two mods whose bridges use the same place in the game's memory cannot (the second would find it taken): the build says so.
+  - These modules are their authors' works: HeyListen ships none of them and changes nothing in them.
 
 - **A rebuild costs a lot of time**: the whole game is translated again from the patched code, then only the compiled parts
   that changed are compiled again. On the main PC (Ryzen 7 7800X3D, 8 build workers) the translation took 9 minutes and the compile and link 6 more: about 16 minutes in all; slower PCs take longer, and the builder shows its own estimate. Taking the mod out later costs the same. Without code mods nothing changes: a game
@@ -336,7 +482,8 @@ What to expect:
 - **Code patches can break the game or the save**, or stop working after a game update. Keep a copy of your saves first.
 - Offsets: both formats count from the start of the module's file, whose header is 0x100 bytes long (a module's own address is
   the offset minus 0x100); a `.pchtxt` offset gets its `@flag offset_shift` added first. A patch may change code, constants
-  and data, but only inside the module (a write outside it, into its header, or between its parts is refused). Two mods that
+  and data, but only inside the module (a write outside it, into its header, or between its parts is refused; the rest of the
+  code's last page is the exception, as on the console, which maps it with the code: bridges sit there). Two mods that
   write the same byte differently are refused, the same value is fine.
 - Where the native engine answers a function itself (graphics recording, job system, physics boxes and so on), a patch inside
   that function wins: the engine leaves that function to the translated code, which carries the patch, and logs it
@@ -371,15 +518,52 @@ release. On Linux the AppImage's `--play` starts the game, and the game asks as 
 
 ## Button prompts
 
-The **Button prompts** row (Insert menu, Controls page) chooses which controller's icons the game shows in its texts and menus:
-Auto follows the controller you plug in, and is the **Keyboard**'s when none is connected (through SDL or XInput); or pick Xbox,
-PlayStation 4, PlayStation 5, Steam Deck, Switch or Keyboard. Keyboard shows the key or mouse button your controls put each action
-on (the first of its two keys), WASD for the left stick's ways (or the movement keys you bound) and the mouse for the camera; the
-ocarina's notes and the pause menu's controller picture keep the Switch's buttons. A new choice shows the
-next time you start the game. The icons are drawn when the builder makes your game folder, from your own game files and
+The **Button prompts** row (Insert menu, Controls page) chooses which controller's icons the game shows in its texts and menus,
+on the ocarina's staff and in its hint, and on the Talk ring: **Auto** follows what you play with, or pick Xbox, PlayStation 4,
+PlayStation 5, Steam Deck, Switch or Keyboard. Auto starts with the first controller's icons (the Keyboard's when none is connected,
+through SDL or XInput), then follows the device that gave input last: the keyboard once you use its keys or the mouse's buttons,
+a controller once you press a button or push a stick over halfway on it (a Switch pad, an Xbox-type pad and a DualSense each show
+their own). It does not flip every second: the other device must be used for a few tenths of a second while the one in use has
+been quiet for a second, and a resting pad's drift or a nudge of the mouse count for nothing. Keyboard shows the key or mouse
+button your controls put each action on (the first of its two keys), including the ocarina's notes, WASD for the left stick's ways
+(or the movement keys you bound) and the mouse for the camera; the pause menu's controller picture keeps the Switch's buttons.
+A new choice, and a new binding on the Controls page, **show at once**: no restart, no reload, the textures and layouts changed in
+place within a frame and the texts that are on screen, the pause menu's hint bar and tabs, the song-score bar, the item labels, at the
+next frame. The row never asks for a restart. Where a mod replaces the game's font, textures or layouts, the mod's own files stay as they are. The choice is saved in `hookshot_options.ini` (`button_prompts=`: 0 Auto, 1 Switch,
+2 Xbox, 3 PlayStation 4, 4 PlayStation 5, 5 Steam Deck, 6 Keyboard). The icons are drawn when the builder makes your game folder, from your own game files and
 [Kenney's](https://kenney.nl/assets/input-prompts) CC0 Input Prompts, into the `prompts` folder there; they are not downloaded or
 copied from anywhere, so a folder from another build is not needed. No `prompts` folder in your game folder (a game built by a release up to 0.4.2,
-whose builder could not draw them): update to a newer release and build again to make it; the game's log says `prompts: no prompts folder` while it is missing.
+whose builder could not draw them): update to a newer release and build again to make it; the game's log says `prompts: NO PROMPTS FOLDER` while it is missing, the Button prompts row's help says it changes nothing, and the builder prints a boxed WARNING when it could not draw them (it needs the packages of `nx2/prompt_requirements.txt`).
+
+## Multiplayer (experimental, off by default)
+
+A first, small way to see other players' Link: up to four games (one host and up to three guests) on one network, or one player opens a UDP
+port on his router. No server of ours, no relay, no account. What is shared is only the other players' Link (where he stands, which way, his
+animation, in the same map); items, flags, enemies and the map itself are not.
+
+The Insert menu's Gameplay tab has **Multiplayer (experimental)** (Off / Host / Join) and **Multiplayer port** (47500 to 47509). They apply
+after a restart. The address of the host and the shared passphrase are two lines of `hookshot_options.ini` in the game folder, typed once:
+
+    multiplayer_address=192.168.1.20
+    multiplayer_passphrase=any words, the same on every game
+
+(the same words on every game, or the packets are dropped; leave the line out for no passphrase). For scripts and tests the switches
+`HL_COOP_HOST=<port>`, `HL_COOP_JOIN=<ip>:<port>` and `HL_COOP_PASS=<words>` do the same and win over the menu.
+
+The other Link is made from your own game's files: run `python -I engine/nx2/puppet_pack.py --romfs <your romfs folder> --out <folder>/puppet`
+once and start the game with `HOS_MODS=<folder>` (the mod folder holds `puppet/romfs`); a game without it shows nothing. A player who sets none
+of this runs none of this code. If Windows asks whether HeyListen may use the network, allow it on a private network for a host; a guest needs
+nothing (its replies come back through its own outgoing packets).
+
+## Sound output device
+
+The **Output device** row (Insert menu, Gameplay page) chooses where the game's sound plays. **Default** follows Windows' default
+output device, as it always did, also when you change that in Windows' sound settings. Any other entry is one active output by
+its name (speakers, a headset, a TV over HDMI): a change applies at once, with no restart and no click. The choice is saved by the
+device's id in `hookshot_options.ini`. When the saved device is not plugged in at the start, the row shows it as *not connected*,
+the sound plays on Default and the game's log (`hookshot_log.txt`) says so; open the menu again once it is back to try it again.
+A device unplugged while you play is left for Default the same way. The **Audio output** row (Auto, Stereo, 5.1) is another
+thing: the speakers the game mixes for, not the device. On Linux the sound goes to SDL's default device and the row has Default only.
 
 ## Known issues
 
@@ -418,7 +602,10 @@ in-game menu (Insert) control it:
   automatically** shows you the exact report and sends it only when you press Send. With this row on, the report is sent at
   once and the window shows only if that fails. The report has the crash's error line with the code of each step named
   (`f_80580b38+0x1c4`, a function name, or a system file and offset), the game version and which lifted code it ran,
-  your GPU, CPU, RAM and operating system, the map, the last 150 lines of the game's log and its settings. Your home
+  your GPU, driver, CPU, RAM and operating system, the map and how long you had played (in all, and in that map), the RAM
+  and memory in use at the crash, the registers' values (a value that looks like text is masked), the last slow frames and
+  Vulkan error of the log, the switches set in hookshot_env.txt (their values only when they are numbers or on/off), the
+  last 150 lines of the game's log (at least the last 100 when it is long) and its settings. Your home
   folder, user name, every folder path and the names of your audio devices are taken out first. It never has your saves,
   the game's files or keys. See [crash reports](crash-reports.md).
 - **Crash reports are published, not kept private**: a report becomes a comment on the project's GitHub issue #55 and a

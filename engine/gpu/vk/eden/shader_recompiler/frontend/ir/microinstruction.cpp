@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 
 #include "shader_recompiler/exception.h"
@@ -65,7 +66,32 @@ Inst::~Inst() {
     }
 }
 
+namespace {
+bool OldDce() {
+    static const bool on = std::getenv("RX_VK_OLD_DCE") != nullptr && std::atoi(std::getenv("RX_VK_OLD_DCE")) != 0;
+    return on;
+}
+} // namespace
+
 bool Inst::MayHaveSideEffects() const noexcept {
+    // (RX_VK_OLD_DCE=1: asked BEFORE the list, never inside it: every case of the list shares its one `return true`, and a return
+    // put after the shuffles' cases also answered for the cases above them (ConditionRef, Reference, PhiMove...): the translator
+    // then dropped those and nearly every program failed to build, v0.4.4-diag3)
+    if (OldDce()) {
+        switch (op) {
+        case Opcode::VoteAll:
+        case Opcode::VoteAny:
+        case Opcode::VoteEqual:
+        case Opcode::SubgroupBallot:
+        case Opcode::ShuffleIndex:
+        case Opcode::ShuffleUp:
+        case Opcode::ShuffleDown:
+        case Opcode::ShuffleButterfly:
+            return false;
+        default:
+            break;
+        }
+    }
     switch (op) {
     case Opcode::ConditionRef:
     case Opcode::Reference:
@@ -80,6 +106,8 @@ bool Inst::MayHaveSideEffects() const noexcept {
     // result. The pseudo-operation fold turns the old-value arm of R2P's Select (VOTE.ANY P6; R2P P6, mask 0x40) into an unused
     // value, and dead code elimination then dropped the vote; on NVIDIA the ballot/shuffle that follows then saw fewer lanes
     // (the black leaves of issue 97). tests/test_dce_convergent_ops.py
+    // (RX_VK_OLD_DCE=1, a diagnosis switch of the Radeon build: they are dropped when nothing reads them, as in v0.4.3. In the translator's
+    // stamp: vk_shader.cpp disk_stamp takes every RX_VK_OLD_ line)
     case Opcode::VoteAll:
     case Opcode::VoteAny:
     case Opcode::VoteEqual:

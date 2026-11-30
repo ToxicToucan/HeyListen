@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define MKWVK_API_VERSION 19
+#define MKWVK_API_VERSION 24
 enum { HOS_OPT_CHEAT_HEARTS = 32, HOS_OPT_CHEAT_FLIGHT, HOS_OPT_CHEAT_ACTION, HOS_OPT_CHEAT_CAMERA };
 /* (hookshot) the Motion page's rows (host/pad_sdl.c reads them, vk_replay.cpp's option answers them): Motion controls on
    or off, the horizontal's and the vertical's sensitivity in percent, each turned around, and the deadzone (0 to 2) */
@@ -171,11 +171,24 @@ typedef struct MkwVkHost {
     /* (version 18) the thread ids (the OS's) of the guest's own threads, at most max: their names are the game's, so the profile
        tells their role (the game) from this. Returns how many */
     int (*profile_threads)(uint32_t *tids, int max);
-    /* (fork, after upstream c66fa9ee3's version 23; this fork has not taken versions 20 to 22) 0 when the guest address `guest`
-       starts a heap block of 4 KB or more the game has freed, and no such block was allocated there since (host/hl_stale_heads.h,
-       the heaps' entry gates; RX_VK_STALE_HEAD_GUARD=0: always 1): a bare storage-table entry the program writes through that
-       points there is stale (gpu/vk/vk_draw.cpp leaves it unbound) */
+    /* (version 20) whether play is on: the player ran in the last quarter second (no title, no load screen: host/hos_main.c
+       hos_oot_player_seen); the Lowest preset measure (gpu/vk/lowend_measure.h) counts the frames of play only */
+    int (*play_on)(void);
+    /* (version 22, heylisten) the audio outputs for the Insert menu's Output device row (host/nn_audio.c): how many there are
+       (listing them again; -1 where the host cannot list them: Linux), one's friendly name and its stable id, and the row's
+       choice: mode 0 the system's default, 1 the device with that id (name: for the host's log). A change applies at once */
+    int (*out_count)(void);
+    const char *(*out_name)(int index);
+    const char *(*out_id)(int index);
+    void (*out_select)(int mode, const char *id, const char *name);
+    /* (version 23, CRASH3) 0 when the guest address `guest` starts a heap block of 4 KB or more the game has freed, and no such
+       block was allocated there since (host/hl_stale_heads.h, the heaps' entry gates; RX_VK_STALE_HEAD_GUARD=0: always 1): a bare
+       storage-table entry the program writes through that points there is stale (gpu/vk/vk_draw.cpp leaves it unbound) */
     int (*bare_head_live)(uint64_t guest);
+    /* (version 24, CRASH3) each range the back end writes back into guest memory (what trace_gpu names MKWVK_TRACE_WRITEBACK
+       and MKWVK_TRACE_LAZY), always, with the submission's timeline value: the crash record's last GPU write-back by page
+       (host/hos_wb_stamp.h). Cheap: no GPU query is made for it */
+    void (*gpu_wrote)(uint64_t guest, uint64_t size, uint64_t value);
 } MkwVkHost;
 enum {
     MKWVK_TRACE_WRITEBACK = 1,     /* a mirror's GPU writes copied into guest memory (in a submission) */
@@ -237,6 +250,9 @@ typedef struct MkwVkRenderer {
        progress under the order lock (RX_VK_RELEASE_HINT): the host gives its thread's virtual core up around the call only then.
        NULL: not known, the host gives it up for each release as an invalidate does */
     int (*nvn_release_may_wait)(void);
+    /* (STUT3, version 21) the window is closing: the caches the back end keeps only by its own saves (the pipeline cache) written
+       now, waiting at most budget_ms for it; returns 1 when it was written in time (host/hos_relaunch.c, before ExitProcess) */
+    int (*save_caches)(uint32_t budget_ms);
 } MkwVkRenderer;
 
 /* the DLL's one export: null when Vulkan is not usable (the executable then falls back to WebGPU) */

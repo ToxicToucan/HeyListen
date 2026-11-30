@@ -299,8 +299,14 @@ static void live_input(void) {
     const int64_t now = hos_now_ns();
     if (now < next_check) return;
     next_check = now + 30000000;
+    /* (STUT3) the open and the read of the live file without the virtual core: on the PC 3050, with its commit at the limit,
+       BaseProcExecutor1 sat 2-4 s in this fopen (ZwCreateFile) holding core 1. Test runs only (HOS_INPUT_LIVE) */
+    const int away = hos_vcore_away();
     FILE *f = fopen(path, "rb");
-    if (!f) return;
+    if (!f) {
+        if (away) hos_vcore_back();
+        return;
+    }
     if (fseek(f, (long)offset, SEEK_SET) == 0) {
         char line[4096];
         while (fgets(line, sizeof line, f)) {
@@ -332,6 +338,12 @@ static void live_input(void) {
                 if (!strncmp(line, "!flasharm", 9)) rx_flash_dark_arm();
                 extern volatile int hos_oot_live_action;   /* host/hos_main.c: "!cheat <action>", as the Cheats page sends */
                 if (!strncmp(line, "!cheat ", 7)) __atomic_store_n(&hos_oot_live_action, atoi(line + 7), __ATOMIC_RELAXED);
+                void hos_bind(int set, int button, int slot, int code);
+                int bind_b = -1, bind_pad = -2;   /* "!bind <HOS_SW_*> <HOS_PAD_*>", as the Controls page binds it (button prompts tests) */
+                if (!strncmp(line, "!bind ", 6) && sscanf(line + 6, "%d %d", &bind_b, &bind_pad) == 2 && bind_b >= 0 && bind_b < HOS_SW_N)
+                    hos_bind(HOS_BIND_PAD, bind_b, 0, bind_pad);
+                extern volatile int hos_prompts_row;   /* host/prompts.c: "!prompts <0 Auto, HOS_PROMPT_* + 1>", as the Button prompts row */
+                if (!strncmp(line, "!prompts ", 9)) __atomic_store_n(&hos_prompts_row, atoi(line + 9), __ATOMIC_RELAXED);
                 hos_log("hid: live command at %.1f s: %.*s", at / 1000.0, (int)(n > 1 ? n - 1 : 0), line);
                 continue;
             }
@@ -340,6 +352,7 @@ static void live_input(void) {
         }
     }
     fclose(f);
+    if (away) hos_vcore_back();
 }
 
 static const struct { const char *name; int b; int axis; int dir; } names[] = {
@@ -582,6 +595,8 @@ void hos_bind(int set, int button, int slot, int code) {
 }
 
 static volatile LONG pad_raw_now;   /* the gamepads' inputs at the last read, 1 << HOS_PAD_* */
+static uint64_t pad_after_menu;     /* (the pads' inputs the Insert menu had, 1 << HOS_PAD_*: each waits until let go) */
+static uint64_t pad_raw_game;       /* (pads_read: the last read's inputs without the menu's chords, 1 << HOS_PAD_*) */
 uint32_t hos_pad_raw(void) { return (uint32_t)pad_raw_now; }
 
 /* A stick axis cut at the dead zone, as XInput's and SDL's pads both are (pad_sdl.c): zone is the Insert menu's "Stick
@@ -593,14 +608,32 @@ int32_t hos_stick_axis(int16_t v, int zone) {
     return (a > t || a < -t) ? a : 0;
 }
 
-static volatile int xinput_pads_now;   /* (xinput_poll: the controllers XInput has) */
+static volatile int xinput_pads_now;   /* (xinput_poll: the controllers XInput has, while it is polled) */
 int hos_xinput_pads(void) { return xinput_pads_now; }   /* (host/prompts.c: Auto's face) */
 
-/* XInput's controllers are read on a thread of their own (xinput_main), never on the game's. Adapted from Longshot
-   c5e1421d2 (git.magicbean.dev/MagicBeanDev/Longshot, GPL-3.0-or-later): XInputGetState on a slot with no controller
-   in it is slow (it looks for the device again, a millisecond or more, longer with Bluetooth or a virtual pad's driver
-   installed), and the game's input read asked all four empty slots each second, in one read: players on a keyboard
-   and mouse got that hitch every second. pads_read now takes the thread's last reading. */
+/* The Switch buttons the controls' pad inputs (1 << HOS_PAD_*) give */
+static uint64_t bound_pad_buttons(uint64_t raw) {
+    uint64_t b = 0;
+    for (int i = 0; i < HOS_SW_N; i++)
+        if (pad_bind[i] >= 0 && (raw >> pad_bind[i] & 1)) b |= 1ULL << i;
+    return b;
+}
+
+/* (host/prompts.c: Auto follows the device in use) when a gamepad and the keyboard last gave input, hos_now_ns, 0 never. A
+   gamepad's: a button down or a stick pushed more than halfway (a resting pad's noise and drift are none). The keyboard's: a key
+   down that is bound to a control or the camera and the movement, or a mouse button (not the mouse's motion). A scripted press
+   (HOS_INPUT_SCRIPT, HOS_INPUT_LIVE) is neither */
+static volatile int64_t input_pad_ns, input_key_ns;
+void hos_input_last(int64_t *pad_ns, int64_t *key_ns) {
+    *pad_ns = __atomic_load_n(&input_pad_ns, __ATOMIC_RELAXED);
+    *key_ns = __atomic_load_n(&input_key_ns, __ATOMIC_RELAXED);
+}
+
+/* (longshot c5e1421d2, #2124) XInput's controllers, read on a thread of their own (xinput_main), never on the game's:
+   XInputGetState on a slot with no controller in it is slow (it looks for the device again, a millisecond or more, longer
+   with Bluetooth or a virtual pad's driver installed), and with no controller plugged in, the game's input read asked all
+   four empty slots each second, in one read. Players on a keyboard and mouse got that hitch every second, and a controller
+   plugged in "raised the frame rate". pads_read now takes the thread's last reading. */
 static void xinput_poll(int64_t now, uint64_t *out_raw, int32_t s[4]) {
     static int64_t retry[XUSER_MAX_COUNT];
     static int was_connected[XUSER_MAX_COUNT];
@@ -663,8 +696,15 @@ static void xinput_poll(int64_t now, uint64_t *out_raw, int32_t s[4]) {
 }
 
 static SRWLOCK xinput_lock = SRWLOCK_INIT;
-static uint64_t xinput_raw;   /* (xinput_main's last reading, by position: 1 << HOS_PAD_*) */
+static uint64_t xinput_raw;              /* (xinput_main's last reading, by position: 1 << HOS_PAD_*) */
 static int32_t xinput_stick[4];
+
+static void xinput_publish(uint64_t raw, const int32_t s[4]) {
+    AcquireSRWLockExclusive(&xinput_lock);
+    xinput_raw = raw;
+    memcpy(xinput_stick, s, sizeof xinput_stick);
+    ReleaseSRWLockExclusive(&xinput_lock);
+}
 
 /* every 2 ms while a controller is there (pads_read's own pace), every 100 ms while none is (an empty slot is asked
    again each second) */
@@ -676,22 +716,24 @@ static DWORD WINAPI xinput_main(void *arg) {
         uint64_t raw = 0;
         int32_t s[4] = {0};
         xinput_poll(hos_now_ns(), &raw, s);
-        AcquireSRWLockExclusive(&xinput_lock);
-        xinput_raw = raw;
-        memcpy(xinput_stick, s, sizeof xinput_stick);
-        ReleaseSRWLockExclusive(&xinput_lock);
+        xinput_publish(raw, s);
         Sleep(xinput_pads_now ? 2 : 100);
     }
     return 0;
 }
 
-/* XInput's pads into raw and s: the thread's last reading (started at the first ask), or read here where there are
-   no threads */
+/* XInput's pads into raw and s: the thread's last reading (the thread starts at the first ask), or read here where there
+   are no threads, or with HOS_XINPUT_THREAD=0 (as before the thread; the switch is HeyListen's own port's name, kept) */
 static void xinput_read(int64_t now, uint64_t *raw, int32_t s[4]) {
 #ifdef __EMSCRIPTEN__
     xinput_poll(now, raw, s);
 #else
-    (void)now;
+    static int threaded = -1;
+    if (threaded < 0) threaded = getenv("HOS_XINPUT_THREAD") ? atoi(getenv("HOS_XINPUT_THREAD")) != 0 : 1;
+    if (!threaded) {
+        xinput_poll(now, raw, s);
+        return;
+    }
     static volatile LONG started;
     if (!started && !InterlockedExchange(&started, 1)) {
         HANDLE h = CreateThread(NULL, 0, xinput_main, NULL, 0, NULL);
@@ -719,15 +761,30 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
     next_read = now + 2000000;
     uint64_t raw = 0;   /* (by position: 1 << HOS_PAD_*) */
     int32_t s[4] = {0};
+    int sdl_pads = 0;   /* (the controllers SDL has open) */
     {   /* every controller SDL knows (DualSense, DualShock 4, Switch Pro, ...: hos/pad_sdl.c) */
         int hos_sdl_pads(uint64_t *buttons, int32_t stick[4]);
         static int was;
         const int n = hos_sdl_pads(&raw, s);
         if (n != was) hos_log("hid: %d controller%s through SDL", n, n == 1 ? "" : "s");
         was = n;
+        sdl_pads = n;
     }
-    xinput_read(now, &raw, s);
+    /* (after Hookshot 731898a2, oscarlosu-lab, #1480 #1583) Steam Input and other controller wrappers show a pad SDL already
+       reads as an Xbox pad on XInput too: both merged, a face button gives the physical button and the Xbox position at
+       once (swapped or doubled buttons, stick jitter). HL_XINPUT_SDL_FIRST=1 leaves XInput's pads out while SDL has a
+       controller open (SDL reads Xbox pads itself); unset or 0, both are merged as before. Off until tried with Steam
+       Input and with an Xbox pad beside another pad. The XInput thread keeps polling either way (prompts' Auto) */
+    static int sdl_first = -1;
+    if (sdl_first < 0) sdl_first = getenv("HL_XINPUT_SDL_FIRST") && atoi(getenv("HL_XINPUT_SDL_FIRST")) != 0;
+    if (!(sdl_first && sdl_pads)) xinput_read(now, &raw, s);
     InterlockedExchange(&pad_raw_now, (LONG)raw);
+    {   /* (Auto's device in use: a button, or a stick past halfway) */
+        const uint64_t pressed = raw & ((1ULL << HOS_PAD_N) - 1);   /* (the touchpad's click is the menu's, not a play) */
+        int strong = 0;
+        for (int i = 0; i < 4; i++) strong |= s[i] > 16384 || s[i] < -16384;
+        if (pressed || strong) __atomic_store_n(&input_pad_ns, now, __ATOMIC_RELAXED);
+    }
     /* Back and Start together open the Insert menu (gpu/vk/vk_menu.cpp, for pads whose Home button the system
        keeps): they reach the game only one at a time */
     const uint64_t chord = 1ULL << HOS_PAD_BACK | 1ULL << HOS_PAD_START;
@@ -740,9 +797,8 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
             if (menu_bind[k] >= 0) mm |= 1ULL << menu_bind[k];
         if (mm && (raw & mm) == mm) raw &= ~mm;
     }
-    uint64_t b = 0;
-    for (int i = 0; i < HOS_SW_N; i++)
-        if (pad_bind[i] >= 0 && (raw >> pad_bind[i] & 1)) b |= 1ULL << i;
+    pad_raw_game = raw;
+    const uint64_t b = bound_pad_buttons(raw);
     cached_buttons = b;
     memcpy(cached_stick, s, sizeof s);
     *buttons |= b;
@@ -753,6 +809,13 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
    otherwise the Insert menu's "Controller in background" row */
 static int pads_in_background(const char *env, int menu) {
     return env ? atoi(env) != 0 : menu != 0;
+}
+
+/* (hookshot) Whether a pad's motion counts: when its buttons do, with the game's window in front, or behind another
+   window when the player asked for the pads there. Otherwise GetSixAxisSensorStates hands out the pad at rest, so a
+   gyro moved while the player is in another window does not turn the camera. tests/test_motion_background.py */
+static int motion_counts(int front, const char *env, int menu) {
+    return front || pads_in_background(env, menu);
 }
 
 #ifndef VK_XBUTTON1
@@ -825,12 +888,41 @@ static int flight_jump_shortcut(uint64_t *buttons, int mode, int menu_open, int 
     return mode > 0;
 }
 
+/* (hookshot, after Hookshot ef13d999) The pads into the game's input, in front and behind other windows alike: while the Insert
+   menu is open they are its own, as the keyboard is (key()), and after it closed until they are let go (the press that closed it
+   never reaches the game). They are read either way, so the letting go is seen */
+static void pads_merge(uint64_t *buttons, int32_t stick[4]) {
+    uint64_t pb = 0;
+    int32_t ps[4] = {0};
+    pads_read(&pb, ps);
+    /* (after Longshot c45be62f) After the menu closes each input it had waits for its own release: one that stays down
+       (a worn trigger, a second pad) no longer keeps the other buttons and the sticks from the game. The first read after
+       the close counts as the menu's too, so the press that closed it waits even when no read saw it while open */
+    static int menu_was;
+    const int menu = rx_option(1, 0);
+    if (menu || menu_was) pad_after_menu |= (uint32_t)pad_raw_now;
+    else pad_after_menu &= (uint32_t)pad_raw_now;
+    menu_was = menu;
+    if (!menu) {
+        *buttons |= pad_after_menu ? bound_pad_buttons(pad_raw_game & ~pad_after_menu) : pb;
+        stick_max(stick, ps);
+    }
+}
+
 static void read_input(uint64_t *buttons, int32_t stick[4]) {
     *buttons = 0;
     memset(stick, 0, 4 * sizeof *stick);
     scripted_input(buttons, stick);
     void hos_oot_autoload_input(void);   /* (host/oot_autoload.c: the Skip title screen row's presses) */
     hos_oot_autoload_input();
+    {   /* HOS_INPUT_SCRIPT_ONLY=1 (test runs): the player's keyboard, mouse and pads are never read, whatever the script holds
+           and wherever the window is. HOS_INPUT_EXCLUSIVE keeps them out only until 5 s after the script's last press, and a
+           harness that passes an empty script (tools/bench/run_bench.py's kokiri-idle) left them in for the whole run: with
+           HOS_INPUT_SCRIPT_BACKGROUND the owner's typing opened menus in test runs behind his windows (27 Nov 2026) */
+        static int script_only = -1;
+        if (script_only < 0) script_only = getenv("HOS_INPUT_SCRIPT_ONLY") != NULL;
+        if (script_only) return;
+    }
     /* A scripted run (a test) takes no input from the player's devices until 5 s after its last press (a variable
        left set in a shell no longer leaves the game without controls), and otherwise the pads count only
        while the game's window is in front, like the keyboard: XInput is global, so a test run in the background
@@ -853,32 +945,21 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
         static const char *env;
         static int looked;
         if (!looked) looked = 1, env = getenv("HOS_INPUT_BACKGROUND");
-        if (pads_in_background(env, rx_option(4, 0))) pads_read(buttons, stick);
+        if (pads_in_background(env, rx_option(4, 0))) pads_merge(buttons, stick);
         return;
     }
-    {   /* (hookshot) while the Insert menu is open the pads are its own, as the keyboard is (key()), and after it
-           closed until they are let go (the press that closed it never reaches the game) */
-        uint64_t pb = 0;
-        int32_t ps[4] = {0};
-        pads_read(&pb, ps);
-        static int after_menu;
-        if (rx_option(1, 0)) after_menu = 1;
-        else if (after_menu && !pad_raw_now) after_menu = 0;
-        if (!after_menu) {
-            *buttons |= pb;
-            stick_max(stick, ps);
-        }
-    }
+    pads_merge(buttons, stick);
     binds_load();   /* (the keys: key_default's, or hookshot_options.ini's; the mouse's buttons once its capture is known) */
+    int key_input = 0;   /* (Auto's device in use: a bound key down) */
     for (int i = 0; i < HOS_SW_N; i++)
-        if (bound_down(i, 0)) *buttons |= 1ULL << i;
+        if (bound_down(i, 0)) *buttons |= 1ULL << i, key_input = 1;
     int32_t mouse[4] = {0};
     /* the mouse's motion: the camera itself (mouse_native.c) with the menu's Mouse camera on Native, else the right
        stick; also the stick while the player camera does not run (the pause menu, other cameras: mouse_native.c) */
     static const char *native_env;
     static int native_looked;
     if (!native_looked) native_looked = 1, native_env = getenv("HOS_MOUSE_NATIVE");
-    /* (fork) first person: always the native path, the view taking the mouse one to one (host/mouse_native.c) */
+    /* first person: always the native path, the view taking the mouse one to one (host/mouse_native.c) */
     const int native = (rx_option(HL_OPT_FIRST_PERSON, 0) && !rx_option(HOS_OPT_CHEAT_CAMERA, 0)) ||
                        (native_env ? atoi(native_env) != 0 : rx_option(6, 0));
     int hos_mouse_native(void);
@@ -896,7 +977,7 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
     mouse_buttons_arm(captured);
     if (captured)
         for (int i = 0; i < HOS_SW_N; i++)
-            if (bound_down(i, 1)) *buttons |= 1ULL << i;
+            if (bound_down(i, 1)) *buttons |= 1ULL << i, key_input = 1;
     /* (the left stick's and the camera's keys: WASD and the arrows or IJKL by default) */
     const int cx = bound_down(HOS_KEY_CAM_RIGHT, captured) - bound_down(HOS_KEY_CAM_LEFT, captured),
               cy = bound_down(HOS_KEY_CAM_UP, captured) - bound_down(HOS_KEY_CAM_DOWN, captured);
@@ -904,6 +985,7 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
                              (bound_down(HOS_KEY_MOVE_UP, captured) - bound_down(HOS_KEY_MOVE_DOWN, captured)) * 32767,
                              cx * 32767, cy * 32767};
     stick_max(stick, keys);
+    if (key_input || keys[0] || keys[1] || keys[2] || keys[3]) __atomic_store_n(&input_key_ns, hos_now_ns(), __ATOMIC_RELAXED);
 }
 
 static void vibration_send(uint64_t handle, uint64_t value);
@@ -926,6 +1008,8 @@ static void npad_states(Ctx *c) {
             hos_log("hid: the game read no controller for %.1f s (lr %#llx)", (now - last_read) / 1e9,
                     (unsigned long long)c->x[30]);
         if (connected) last_read = hos_hid_last_read = now;
+        void hos_prompts_live(void);   /* (host/prompts.c: a new face or new controls shown at once, looked at every 100 ms) */
+        if (connected) hos_prompts_live();
         int known = 0;
         for (int i = 0; i < nseen; i++) known |= seen_ids[i] == id;
         if (!known && nseen < 16) {
@@ -961,8 +1045,10 @@ static void npad_states(Ctx *c) {
         }
         /* Sprint with L3 (the Controls row, host/oot_sprint.c): with it on the left stick's press (the game's LS) is Sprint's, not the
            game's, except for one that begins outside gameplay. Off: the buttons as they are. */
-        uint64_t hos_sprint_input(uint64_t buttons, int on, int blocked);   /* host/oot_sprint.c */
-        buttons = hos_sprint_input(buttons, rx_option(HL_OPT_SPRINT, 0), menu_open);
+        uint64_t hos_sprint_input(uint64_t buttons, int on, int blocked, int moving);   /* host/oot_sprint.c */
+        const int zone = rx_option(11, 0);   /* (the menu's Stick dead zone: the left stick at rest for Sprint's Toggle) */
+        const int moving = hos_stick_axis((int16_t)stick[0], zone) || hos_stick_axis((int16_t)stick[1], zone);
+        buttons = hos_sprint_input(buttons, rx_option(HL_OPT_SPRINT, 0), menu_open, moving);
         __atomic_store_n(&flight_input, flight, __ATOMIC_RELAXED);
         __atomic_store_n(&free_camera_axes, axes, __ATOMIC_RELAXED);
         __atomic_store_n(&free_camera_height, height, __ATOMIC_RELAXED);
@@ -1034,7 +1120,11 @@ HLE(_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxi
     static const float at_rest[18] = {0, 0, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
     int hos_sdl_motion_history(HosMotionSample *out, int max);   /* pad_sdl.c */
     HosMotionSample h[HOS_MOTION_HISTORY];
-    const int live = count ? hos_sdl_motion_history(h, count) : 0;
+    static const char *background_env;
+    static int background_looked;
+    if (!background_looked) background_looked = 1, background_env = getenv("HOS_INPUT_BACKGROUND");
+    const int counts = motion_counts(game_in_front(), background_env, rx_option(4, 0));
+    const int live = count && counts ? hos_sdl_motion_history(h, count) : 0;
     /* (each switch between live and at rest moves the numbers a whole history past the last ones given out, so no entry
        of one ever has a number an entry of the other had) */
     if (live) {

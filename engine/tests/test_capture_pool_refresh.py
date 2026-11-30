@@ -40,10 +40,12 @@ def main():
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <atomic>
 using Range = std::pair<uint64_t, uint64_t>;
 static uint64_t captures_made, pool_cap_built, cap_ranges_ver = 1, expiry;
 static uint32_t pool_cap_gen, generation = 1;
 static unsigned scans;
+static bool dg_refresh_ran;   // (DEGRADE4's log-only flag)
 static int only_gpu;
 static std::vector<Range> pool_cap_ranges, all_pool_ranges;
 struct PoolStartHash { size_t operator()(uint64_t k) const { return (size_t)k; } };
@@ -52,6 +54,9 @@ static std::vector<Range> pools = {{0x2000, 0x1000}};
 static uint64_t capture_pool_max() { return 1u << 20; }
 static uint64_t eager_captures() { return expiry; }
 static int cap_only_gpu() { return only_gpu; }
+static bool nvn_records_expire() { return false; }   // (DEGRADE5: no finalized records in this fixture)
+static bool mem_diag_on() { return false; }
+static std::atomic<int64_t> dg_ver_expire, dg_ver_all, dg_ver_poolcap;   // (DEGRADE5: the diag counters)
 static void* GetModuleHandleA(const char*) { return nullptr; }
 static void* GetProcAddress(void*, const char*) { return nullptr; }
 struct Host {

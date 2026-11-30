@@ -64,6 +64,19 @@ LANGUAGES = [("en-US", "English (US)"), ("en-GB", "English (UK)"), ("fr", "Frenc
              ("zh-Hant", "Chinese (Traditional)")]
 
 
+def prompts_warning(why):
+    """(hookshot) The Button prompts row of the menu does nothing without the prompts folder: said loudly, as a player who built from
+    source finds out only by playing (the game's log and the row's hint say it too)"""
+    bar = "=" * 78
+    print()
+    print(bar)
+    print("WARNING: the button icon sets (PlayStation, Xbox, Steam Deck, Keyboard) were NOT generated: " + why + ".")
+    print("The game will show the Switch's icons whatever the Button prompts row says.")
+    print("To make them: pip install -r nx2/prompt_requirements.txt (with the Python that runs this build), then build again.")
+    print(bar)
+    print(flush=True)
+
+
 def no_throttle(handle=None):
     """(issue 87) Windows' power throttling (EcoQoS) slows a background window's processes to almost nothing on some machines: the
     build sat at 0% CPU. Turned off for this process, or the one whose handle this is"""
@@ -1203,7 +1216,19 @@ def lift_key(exefs, work, env):
         import guest_locals
         lift_env["hl hooks"] = " ".join("%x" % a for a in sorted(guest_locals.hl_hook_addresses()))
     h.update(repr(sorted(lift_env.items())).encode())
+    h.update(lift_host_addresses().encode())
     return h.hexdigest()
+
+
+def lift_host_addresses():
+    """(OLD1) the guest addresses host/hl_*.c gates or hooks, which the lift itself reads (guest_locals.mentioned_addresses: those
+    functions keep the context, so their lifted text differs): sorted, one text. Only the addresses: an edit of a hook's C or
+    hash that adds or drops none keeps the lift skipped (docs/research/lift-key-host-files.md)"""
+    import hl_gates
+    found = set()
+    for table in (hl_gates.wanted(), hl_gates.wanted_steps(), hl_gates.wanted_movies(), hl_gates.wanted_lifts()):
+        found |= {int(a, 16) for a in table}
+    return "host addresses " + " ".join("%x" % a for a in sorted(found))
 
 
 def gen_print(gen):
@@ -1361,8 +1386,27 @@ def place_fsr_runtime(out):
         ffx.install(ffx_folder(), out, say=lambda line: print(line, flush=True))   # (it says what it left alone)
         return None
     dst = ffx.install(ffx_folder(), out)
-    print("AMD FSR 4: AMD's runtime in %s (AMD's, under AMD's license)" % dst, flush=True)
+    print("AMD FSR 4: AMD's runtime in %s (FSR 4 and frame generation; AMD's, under AMD's license)" % dst, flush=True)
     return dst
+
+
+def fsr_runtime_only(a):
+    """--fsr-runtime-only (with --out <game folder>, --fetch-fsr-runtime, --accept-amd-license; the Builder's "Get the file" for a
+    folder built with AMD FSR 4 before AMD's frame generation file was fetched): only AMD's runtime fetched and placed, nothing
+    translated or compiled. Only for a folder built with AMD FSR 4 (its mark), Windows"""
+    out = os.path.abspath(a.out or a.update or "")
+    if LINUX:
+        fail("AMD publishes its FSR runtime for Windows only; on Linux see the readme (amd_fidelityfx_upscaler_vk.so).")
+    if not os.path.isfile(os.path.join(out, FSR_MARK)):
+        fail("This game folder was not built with AMD FSR 4, so AMD's runtime has nothing to be added to: build it again with "
+             "the AMD FSR 4 box ticked.")
+    fetch_fsr_runtime(a)
+    place_fsr_runtime(out)
+    if not os.path.isfile(os.path.join(out, ffx_script().FRAMEGEN)):
+        fail("AMD's frame generation file is not in the game folder (the line above says why: AMD's DLLs of your own, or a download that "
+             "did not finish). Check the connection and try again, or build the game again with the AMD FSR 4 box ticked.")
+    say("done", out)
+    return 0
 
 
 def place_ngx_runtime(out):
@@ -1455,6 +1499,9 @@ def parse_args():
     p.add_argument("--fetch-fsr-runtime", action="store_true",
                    help="with --fsr (Windows): download AMD's FSR runtime (scripts/ffx_sdk.py) and put it in the game folder")
     p.add_argument("--accept-amd-license", action="store_true", help="AMD's FSR SDK license, accepted (with --fetch-fsr-runtime)")
+    p.add_argument("--fsr-runtime-only", action="store_true",
+                   help="with --out <game folder built with AMD FSR 4>, --fetch-fsr-runtime and --accept-amd-license (Windows): only AMD's runtime "
+                        "fetched and placed (the file a folder built before AMD's frame generation was added lacks), no build")
     # (the opt-in reports, off unless asked: the setup screen's two ticks write the game's own menu rows, nothing else of the file)
     p.add_argument("--send-perf-stats", action="store_true",
                    help="write send_performance_stats=1 into the game folder's hookshot_options.ini (the menu's Send performance statistics)")
@@ -1566,6 +1613,8 @@ def main(a=None):
     if a is None:
         a = parse_args()
     prepare_setup(a)
+    if getattr(a, "fsr_runtime_only", False):
+        return fsr_runtime_only(a)
     resolve_game(a)
     if a.jobs is not None and a.jobs < 0:
         fail("--jobs must be 1 or more, or 0 for automatic.")
@@ -1689,6 +1738,8 @@ def main(a=None):
         shutil.copytree(exefs, kept)
     check_supported_build(exefs)
     code_ranges = apply_code_mods(a, out, exefs)
+    import exefs_mods
+    code_built = exefs_mods.built_snapshot(exefs_mods.mods_root(out), exefs_mods.read_state(out))   # (what this build applies: the mod manager's record)
 
     # (made once on the development PC: lists of addresses and counts, no game code)
     for name in ("hot_funcs.txt", "hot_order.txt", "hookshot_pieces.prof", "hookshot.res"):
@@ -1757,11 +1808,15 @@ def main(a=None):
     # (the functions the exeFS mods patch: no entry gate goes into them, and the engine is told the same list at start, so that no
     # native answer overrides a patched function. The list is written with the game's other files below)
     code_patch_list, patched = "", {}
+    import subsdk_mods   # (the places inside game functions an added module jumps to count as patched: that function is cut there)
+    added_entries = subsdk_mods.add_mid_ranges(code_ranges, os.path.join(work, "sa", "image"))
     if code_ranges:
         import exefs_mods
         code_patch_list, patched = exefs_mods.patched_functions(code_ranges, os.path.join(work, "sa", "image"),
                                                                 say=lambda t: print(t, flush=True))
         print("code mods: the patches touch %d function(s) of the translated game" % len(patched), flush=True)
+        for line in subsdk_mods.replacement_report(patched, added_entries):
+            print(line, flush=True)
     before = gen_print(gen_dir)
     hl_gates.apply(gen_dir, quiet=True, skip=patched)
     if gen_print(gen_dir) != before:
@@ -1907,9 +1962,9 @@ def main(a=None):
     prompts = os.path.join(out, "prompts")
     shutil.rmtree(prompts, ignore_errors=True)
     if importlib.util.find_spec("fontTools") is None:
-        print("the button prompts of other controllers were not made (no fontTools): the game shows its own", flush=True)
+        prompts_warning("fontTools is not installed")
     elif run(PY + [os.path.join(HERE, "prompt_assets.py"), "--romfs", romfs, "--out", prompts], check=False, output=sys.stderr):
-        print("the button prompts of other controllers were not made: the game shows its own", flush=True)
+        prompts_warning("nx2/prompt_assets.py failed (see its output above: it needs fontTools, Pillow, astc-encoder-py and texture2ddecoder)")
         shutil.rmtree(prompts, ignore_errors=True)
     icon = os.path.join(ROOT, "assets", "heylisten.png")
     if LINUX and os.path.exists(icon):   # (the window's icon: host/posix/display_sdl.c)
@@ -1923,6 +1978,7 @@ def main(a=None):
             f.write(code_patch_list)
     elif os.path.exists(patch_list):
         os.remove(patch_list)
+    exefs_mods.write_built(out, code_built)
     language = os.path.join(out, "language.txt")   # (the same text as host/nn_applet.c writes)
     with open(language, "w", encoding="utf-8", newline="\n") as f:
         f.write("# The game's language. Change the line below to one of the codes listed here, save, and start the game again.\n\n%s\n\n" % a.language)

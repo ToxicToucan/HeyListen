@@ -1,5 +1,6 @@
 # Copyright (C) 2026 Sacrappy
-"""The order thread's default (DECOUPLE3, docs/research/decouple-cross-frame.md 4.9): RX_VK_ORDER_THREAD on where the host keeps a
+"""The order thread's default (on again by the rule since 27 Nov 2026; off with HL_ORDER_THREAD_AUTO=0): the rule of
+DECOUPLE3 (docs/research/decouple-cross-frame.md 4.9) decides: RX_VK_ORDER_THREAD on where the host keeps a
 core for the replay, off elsewhere, and the switch always wins.
 
 By the text: host/hos_main.c sets RX_VK_ORDER_THREAD=1 only when it is not set and hos_reserved_cpus() names a core; it does so
@@ -33,10 +34,14 @@ def need(c, msg):
 def main():
     hm = (ROOT / "host/hos_main.c").read_text(encoding="utf-8")
     f = function(hm, "static void order_thread_default(void) {")
+    # (the rule decides again unless HL_ORDER_THREAD_AUTO=0; that check comes first)
+    auto = 'if (getenv("HL_ORDER_THREAD_AUTO") && atoi(getenv("HL_ORDER_THREAD_AUTO")) == 0) return;'
+    need(auto in f and f.index(auto) < f.index('_putenv("RX_VK_ORDER_THREAD=1");'),
+         "HL_ORDER_THREAD_AUTO=0 no longer keeps the order thread off")
     need('if (getenv("RX_VK_ORDER_THREAD") || !hos_reserved_cpus()) return;' in f,
          "the default overrides a set switch, or is on without a core kept for the replay")
     need('_putenv("RX_VK_ORDER_THREAD=1");' in f and 'setenv("RX_VK_ORDER_THREAD", "1", 0);' in f, "the default does not set the switch")
-    need(hm.count("    load_hookshot_env();\n    order_thread_default();\n") == 2,
+    need(hm.count("    load_hookshot_env();\n    v043_defaults();\n    order_thread_default();\n") == 2,
          "the default is not decided right after hookshot_env.txt in both of main's paths")
     need("RX_VK_ORDER_THREAD" not in function(hm, "__attribute__((constructor)) static void heylisten_env_defaults(void) {"),
          "the default is set before hookshot_env.txt is read (its =0 and HOS_RESERVE_CORE=0 would not count)")

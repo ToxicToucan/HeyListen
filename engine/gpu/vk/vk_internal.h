@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "vk_loader.h"
@@ -72,13 +73,14 @@ struct Device {
     VkQueue queue = VK_NULL_HANDLE;
     // extensions in use
     bool frag_shading_rate = false;   // (RX_VK_VRS: VK_KHR_fragment_shading_rate's pipeline rate, 2x2 usable; vk_vrs.h)
-    bool mesh_shader = false, external_memory_host = false, external_memory_fd = false, dma_buf_import = false, pipeline_library = false,
+    bool mesh_shader = false, mesh_queries = false, external_memory_host = false, external_memory_fd = false, dma_buf_import = false, pipeline_library = false,
          graphics_pipeline_library = false, custom_border_color = false, dynamic_state3 = false,
          depth_clip_control = false, null_descriptor = false, index_uint8 = false, push_descriptor = false,
          conditional_rendering = false, provoking_vertex = false, vertex_divisor = false, stencil_export = false, memory_budget = false,
          checkpoints = false,   // (RX_VK_CHECKPOINTS: VK_NV_device_diagnostic_checkpoints)
          buffer_marker = false, // (RX_VK_CHECKPOINTS=1 without the NV extension: VK_AMD_buffer_marker, AMD and Intel)
          device_fault = false,  // (VK_EXT_device_fault: what a lost device faulted on)
+         amd_shader_info = false, // (MESH1, RX_VK_FALLBACK_STATS=1 only: VK_AMD_shader_info, the fallback stages' registers)
          sparse_images = false, // (sparse resident 2D images on the queue: the terrain's huge arrays)
          sparse_buffers = false, // (sparse-bound buffers on the queue: a pool imported as several dma-bufs)
          view_2d_of_3d = false, // (VK_EXT_image_2d_view_of_3d: a 3D texture a 2D sample instruction reads)
@@ -157,8 +159,14 @@ extern Device dev;
 /// maxComputeWorkgroupSubgroups invocations (VUID-VkPipelineShaderStageCreateInfo-pNext-02756), a limit the spec sets no minimum
 /// for. The default, 64: a task or mesh workgroup has 63 threads at most (a 6-bit count), and the mesh fallback runs the same
 /// workgroups as compute shaders
+/// (RADEON1, a diagnosis switch) RX_VK_OLD_PIN_LIMIT=1: the pin as v0.4.3 had it, whatever maxComputeWorkgroupSubgroups says (214df57aa)
+inline bool old_pin_limit() {
+    static const bool on = getenv("RX_VK_OLD_PIN_LIMIT") && atoi(getenv("RX_VK_OLD_PIN_LIMIT")) != 0;
+    return on;
+}
 inline bool pins_32(VkShaderStageFlags stage, uint64_t invocations = 64) {
     if (!(dev.sg32_stages & stage)) return false;
+    if (old_pin_limit()) return true;
     const VkShaderStageFlags workgroup = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
     return !(stage & workgroup) || invocations <= 32ull * dev.max_workgroup_subgroups;
 }
@@ -295,10 +303,20 @@ void checkpoints_report();
 [[noreturn]] void device_lost();
 /// VK_AMD_buffer_marker's buffer, for RX_VK_CHECKPOINTS on a device without the NV checkpoints (vk_draw.cpp)
 void buffer_markers_init();
+/// (RADEON2) RX_VK_CHECKPOINTS_MASK / _STAGE: what is written, logged once at start-up (vk_draw.cpp)
+void checkpoint_mask_log();
 void coopmat_init();   // vk_coopmat.cpp (once the device is made)
 /// A marker of another kind of GPU work (m: mirror sync, b: write-back, u: texture upload, g: GPU unswizzle; key: its
 /// pool or texture), RX_VK_CHECKPOINTS
 void checkpoint_mark(VkCommandBuffer cmd, uint64_t key, char kind, char shape = 0, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0);
+// (RADEON1, RX_VK_CHECKPOINTS=2: vk_diag.cpp's hooks and the replay's roles; all of them do nothing below level 2)
+int checkpoint_level();
+void diag_mark(VkCommandBuffer cmd, char kind, char shape, uint32_t a, uint32_t b, uint32_t c, uint64_t key);
+void diag_cb_begin(VkCommandBuffer cmd);
+void diag_cb_end(VkCommandBuffer cmd);
+void diag_cb_role(VkCommandBuffer cmd, char role);
+void diag_cb_submit(VkCommandBuffer cmd);
+void vk_diag_install();
 
 /// Parallel replay (vk_replay.cpp, RX_VK_PARALLEL): while segments of a submission are recorded on several threads,
 /// what they share (textures and their uploads, programs, pipelines, samplers, pools and memory stamps) is used under
@@ -441,6 +459,7 @@ uint64_t gpu_pool_start(uint64_t gpu); // (EvilOOT) and where it begins
 bool create_buffer_cached(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buffer, VmaAllocation& allocation,
                           void** mapped, bool dedicated = false);   // (vk_vma.cpp: cached host memory, mapped)
 void flush_mapped(VmaAllocation allocation, uint64_t size);
+void flush_mapped_range(VmaAllocation allocation, uint64_t offset, uint64_t size);
 void invalidate_mapped(VmaAllocation allocation, uint64_t size);   // (the CPU is to read what the GPU wrote: a no-op in coherent memory)
 void memory_stamp_gpu(uint64_t guest, uint64_t size);   // (a GPU write: memory_stamp, and the pages noted)
 void memory_protect_gpu(uint64_t guest, uint64_t size);  // (RX_VK_PROTECT_BARE=1: pages a shader writes through a table pointer)
@@ -515,6 +534,27 @@ bool rbring_on();
 bool rbring_check_on();
 void rbring_note_read(uint64_t guest, uint64_t size);
 void rbring_note_written(uint64_t guest, uint64_t size);
+void ot_note_r4_writer();   // (FLASH2, vk_replay.cpp) a 0x3980 range bound for writing on the order thread: the job's place in its frame
+void r4map_note_write(uint64_t guest, uint64_t size);   // (ORDER2, vk_replay.cpp, RX_VK_ORDER_R4_MAP: a written binding of a readback class R4/R5/R6 size, logged in the window)
+void r4map_read(uint64_t gpu, uint64_t size, int64_t t_enter);   // (ORDER2: a CPU read of those ranges, after invalidate's waits)
+void r4map_job(int kind, uint64_t value, uint64_t queue, uint64_t seq, uint64_t since, int64_t queued_ns, int64_t t0, int64_t t1);   // (ORDER2: an order-thread job run)
+extern std::atomic<int64_t> r4map_job_t0;   // (ORDER2: the start of the order thread's current job, steady clock ns)
+// (ORDER2, vk_rbearly.cpp, RX_VK_RB_EARLY, docs/research/order-readback-decouple.md) the 0x3980 culling results copied right behind each
+// program that writes them; the read waits for its own frame's copy only
+int rbearly_mode();
+void rbearly_note_read(uint64_t guest, uint64_t size);
+bool rbearly_bind(uint64_t guest, uint64_t size, VkBuffer buffer, VkDeviceSize offset);   // (true: served, its write-back left out)
+void rbearly_note_written(uint64_t guest, uint64_t size);   // (every written binding: an overlap taints a served range)
+void rbearly_after_dispatch(VkCommandBuffer cmd);
+bool rbearly_split_take();   // (true once after the dispatch that recorded a final copy: the replay ends its part there)
+bool rbearly_answer(uint64_t gpu, uint64_t size);
+void rbearly_check(uint64_t gpu, uint64_t size);
+extern std::atomic<uint64_t> ot_cur_job;
+uint64_t ot_current_job();   // (vk_replay.cpp: the order thread's job being replayed, its sequence number; 0 none)
+uint64_t ot_rb_target();     // (the last submission handed over before the newest present: what a read of the frame's results needs)
+uint64_t ot_rb_done();       // (the order thread's done mark)
+bool ot_on();                // (RX_VK_ORDER_THREAD in effect)
+void ot_describe_now(char* out, size_t cap);   // (ORDER2: the order thread's job now, for a read that waits long)
 /// (stream SUB1) the readback ring's staged ranges of one submission: its own list, so a submission that ends after the next began flushes its own
 struct RbPending {
     struct Req {
@@ -531,6 +571,8 @@ bool rbring_serves(uint64_t guest, uint64_t size);
 bool rbring_quiet(uint64_t guest, uint64_t size);
 void rbring_quiet_result(uint64_t size, bool changed);
 void rbring_apply(uint64_t gpu, uint64_t size);
+/// (FLICK1, RX_VK_ORDER_METER_PACE) at a present's hand-over with the order thread: wait (bounded) for the frame's usual exposure-meter reads
+void rbring_meter_pace(int64_t clock);
 void rbring_check(uint64_t gpu, uint64_t size);
 /// (EXPO1, HL_METER_LOG) the ring's state of a range as one line of text (served or not, counters, entries newest first)
 void rbring_describe(uint64_t guest, uint64_t size, char* out, size_t cap);
@@ -538,6 +580,12 @@ void rbring_describe(uint64_t guest, uint64_t size, char* out, size_t cap);
 bool rbring_test_direct(uint64_t guest, uint64_t size);
 /// (EXPO1, HL_METER_LOG=<rows>, default off: the exposure meter's diagnostic rows; vk_draw.cpp)
 int meter_log_rows();
+/// (FLASH1, HL_METER_TRACE=1, default off) a row for EVERY read of a meter block (and the mean luminance of every shot): the game's
+/// frame, the replay's presents, the sums the game is handed and where they came from. What this thread's last rbring_apply did:
+/// kind 1 an entry applied, 2 the last value handed back, 3 nothing new, 4 not done in time, 0 not called; the entry's tag and value
+struct RbApplyNote { int kind = 0; int64_t c = 0, tag = 0; uint64_t value = 0; };
+RbApplyNote rbring_take_note();
+bool meter_trace_on();
 /// (FIF1, vk_replay.cpp) the ring's frame count: presents_now, or with RX_VK_FRAMES_IN_FLIGHT the game's own count of presents; an entry's
 /// tag (the count at its submission's submit); and the wait (bounded) for the replay to have staged the frames a read at frame c may get
 int64_t rb_frame_now();
@@ -555,6 +603,7 @@ void sampler_counts(uint32_t* made, uint32_t* retired_waiting, uint64_t* retired
 /// (HeyListen, HL_TRACE) one of the back end's writes into guest memory, or a mirror's or an import's life, for the crash
 /// recorder (vk_api.h trace_gpu; nothing when it is off)
 inline void trace_gpu(uint32_t what, uint64_t guest, uint64_t size, uint64_t pool, uint64_t value) {
+    if (host && host->gpu_wrote && (what == MKWVK_TRACE_WRITEBACK || what == MKWVK_TRACE_LAZY)) host->gpu_wrote(guest, size, value);   // (CRASH3: always)
     if (host && host->trace_gpu) host->trace_gpu(what, guest, size, pool, value, vk_timeline_completed());
 }
 void vk_timeline_wait(uint64_t v);
@@ -617,6 +666,7 @@ void res_note_pipeline_use(VkPipeline pl);   // (vk_draw.cpp, RX_VK_RES_LOG: a p
 void res_pipeline_counts(size_t* graphics, size_t* used, int64_t* modules_dropped);
 // device memory (vk_vma.cpp, Vulkan Memory Allocator)
 bool vma_init(PFN_vkGetInstanceProcAddr gipa);
+bool vma_up();
 bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& allocation, bool dedicated = false, bool target = false);
 void destroy_image(VkImage image, VmaAllocation allocation);
 /// (RX_VK_REAP, vk_vma.cpp) fn on the reaper's thread, in the order given, or here with RX_VK_REAP=0: a texture's views, a buffer, memory
@@ -626,8 +676,17 @@ void reap(std::function<void()> fn);
 bool reap_drain();
 int64_t reap_queued();
 void reap_report(char* out, size_t n);
+/// (RX_VK_BLOCK_RECLAIM, vk_texture.cpp) whether the image pools' blocks are counted and given back by evicting what holds them
+bool block_reclaim_on();
+/// (RX_VK_BLOCK_RECLAIM) the block of the textures' image pool (generations included) an allocation is in; null for any other
+VkDeviceMemory image_block_of(VmaAllocation allocation);
+/// (RX_VK_BLOCK_RECLAIM) the images in each block of the textures' pool now (any image: the upscaler's and the scratch ones too),
+/// and those blocks' bytes and the bytes allocated in them
+void image_blocks_now(std::unordered_map<VkDeviceMemory, uint32_t>& images, uint64_t* block_bytes, uint64_t* alloc_bytes);
 /// What an allocation really takes (VkMemoryRequirements.size: padding, alignment, the driver's metadata), 0 for none
 uint64_t allocation_size(VmaAllocation allocation);
+/// (RX_VK_VRAM_BUDGET_MB, vk_vma.cpp) the video memory the driver lets the process use, as a measurement forces it on a big card; 0 when not set
+uint64_t forced_budget_bytes();
 /// (TICK-023/030) the size from which an image gets memory of its own (RX_VK_BIG_IMAGE_MB, 16 MB; 0: none)
 uint64_t big_image_bytes();
 /// (dedicated: its own memory object, not a share of a 64 MB block: for the 16 to 32 MB ones that fit two to a block and leave
@@ -643,9 +702,28 @@ bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free = nullptr
 /// vram_usage asked of the driver now (VMA asks again for a new frame index), for the status line; false when the driver
 /// gives no budget (VK_EXT_memory_budget): used is then the game's own allocations
 bool vram_usage_now(uint64_t* used, uint64_t* budget);
+/// the system-memory heaps the GPU reaches: used, and what the driver allows (vk_vma.cpp)
+bool system_heap_usage(uint64_t* used, uint64_t* budget);
 void vma_log_heaps();
+/// (LAP2, vk_trace.cpp: HOS_VK_TRACE=<file>) every Vulkan call that returns an error told, the memory and device calls in a ring file;
+/// the last error this thread's wrapped calls saw (0: none), a note into the ring
+/// (LAP2, vk_ram_guard.cpp: RX_VK_MEM_GUARD=1) memory blocks and descriptor pools not asked of the driver while the PC's available RAM is short
+bool ram_guard_on();
+bool ram_guard_blocks();
+void ram_guard_draw_left_out();
+bool ram_guard_counts(int64_t* pools, int64_t* draws, int64_t* blocks);
+uint64_t ram_guard_reserve_mb();
+uint64_t ram_avail_mb();
+bool ram_guard_low(uint64_t need_mb, uint64_t reserve_mb);
+bool ram_guard_pool_ok();
+void ram_guard_install();
+void vk_trace_install();
+void vk_trace_sampler();
+int32_t trace_last_error();
+void trace_note(uint16_t what, uint64_t a, uint64_t b);
 /// (TICK-019) one log line: which memory type and heap an allocation landed in (device-local / host-visible / cached)
 void log_alloc_where(const char* what, VmaAllocation allocation);
+bool log_alloc_uncached(const char* what, VmaAllocation allocation);   // (issue 135: logs a host-visible buffer without HOST_CACHED)
 /// (TICK-019) GPU reads straight from imported guest memory outside the buffer bindings' count: texel buffer views, GPU unswizzles
 extern std::atomic<int64_t> st_import_texel_views, st_import_texel_bytes, st_import_unswizzle_bytes;
 /// (longshot #404, vk_draw.cpp) the pipelines the driver refused for want of memory so far (VK_ERROR_OUT_OF_DEVICE_MEMORY or

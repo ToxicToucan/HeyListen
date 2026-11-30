@@ -84,6 +84,25 @@ void hl_answer(uint64_t guest, A64Fn fn, HlOn on, const char *what);
    held while the choice only flickers. One line. Nothing in C. */
 #define HL_OCB_HOOK(addr, hash)     __attribute__((constructor)) static void hl_ocb_decl_##addr(void) { hl_gate_declared(0x##addr##ULL); }     extern const int hl_ocb_hook_##addr
 
+/* HL_TALK_HOOK(826df3c0, "<hash>", <event>): a lift hook (nx2/hl_gates.py) at the entry of a function: hos_oot_talk_event(<event>)
+   (host/hl_talklog.c, a diagnostic: how long a talk takes to show its text box). Nothing in C. */
+#define HL_TALK_HOOK(addr, hash, event) \
+    __attribute__((constructor)) static void hl_talk_decl_##addr(void) { hl_gate_declared(0x##addr##ULL); } \
+    extern const int hl_talk_hook_##addr
+
+/* HL_NAVITURN_HOOK(808b5ff0, "<hash>[,<hash>]"): a lift hook (nx2/hl_gates.py) at the entry of the core of Navi's turn toward Link:
+   above a cap of 60 it runs at 60 Hz (host/hl_high_fps.c, hos_oot_navi_turn). Nothing in C. */
+#define HL_NAVITURN_HOOK(addr, hash) \
+    __attribute__((constructor)) static void hl_naviturn_decl_##addr(void) { hl_gate_declared(0x##addr##ULL); } \
+    extern const int hl_naviturn_hook_##addr
+
+/* HL_WRAP_HOOK(800219e0, "<hash>[,<hash>]"): a lift hook (nx2/hl_gates.py) that lets host code run before and after the WHOLE function:
+   at its head, when a module registered for the address (host/hl_wrap.h, hl_wrap_register), the function runs between
+   hl_wrap_enter and hl_wrap_leave. Unregistered: one load and a branch. Nothing in C. */
+#define HL_WRAP_HOOK(addr, hash) \
+    __attribute__((constructor)) static void hl_wrap_decl_##addr(void) { hl_gate_declared(0x##addr##ULL); } \
+    extern const int hl_wrap_hook_##addr
+
 /* HL_HEAP_HOOK(804566e0, "<hash>"): a lift hook (nx2/hl_gates.py) around f_804566e0's four allocations that are not checked
    (two CPU buffers, two GPU-memory calls): a failed one is tried again in the heap's parents (host/hl_heap_retry.c). Both
    pairs of lines or none. Nothing in C. */
@@ -98,6 +117,11 @@ void hl_answer(uint64_t guest, A64Fn fn, HlOn on, const char *what);
 #define HL_HEAP_HOOK(addr, hash) \
     __attribute__((constructor)) static void hl_heap_decl_##addr(void) { hl_gate_declared(0x##addr##ULL); } \
     extern const int hl_heap_hook_##addr
+
+/* HL_NEW_HOOK(8005ebe0, "<hash>") (operator new) and HL_NEW_HOOK(8005eca0, "<hash>") (aligned_alloc): a lift hook (nx2/hl_gates.py)
+   where the game's allocator ends in null: hl_oot_new_null tells it once, with the heap, its size and free size, the size asked and
+   the caller (host/hl_alloc_null.c). Nothing else changes. */
+#define HL_NEW_HOOK(addr, hash)     __attribute__((constructor)) static void hl_new_decl_##addr(void) { hl_gate_declared(0x##addr##ULL); }     extern const int hl_new_hook_##addr
 
 /* HL_WHOLE_HOOK(80a87e50, "<hash>", <reg>, "<key>"[, "u" | "u<N>"]); a lift hook (nx2/hl_gates.py) after the function's cut of an amount of
    the frame step to whole frames into x<reg>, making the count hos_frame_whole(<key>, amount, count) (host/hl_step.c): the

@@ -29,12 +29,14 @@
 #include <vector>
 
 #include "vk_paths.h"
+#include "vk_opt_ids.h"   // (HL_OPT_PROMPTS_LIVE, HL_OPT_PROMPTS_MISSING)
 #include "../../host/hos_atomic_file.h"   // (the options file is written whole or not at all)
 #include "vk_menu.h"
 #include "vk_perf.h"
 #include "perf_report.h"   // (telemetry_available, perf_frame_shown: the two telemetry rows)
 #include "perf_parts.h"   // (the host's pushes at each present: the frame's pacing sleep, a map loading)
 #include "vk_menu_hit.h"
+#include "modmenu.h"   // (the Mods tab: its state, and the helper process it talks to the mod manager through)
 #include "vk_draw.h"   // (pipeline_cache_save: Restart now keeps what was built)
 #include "oot_cheat_items.h"
 #include "vk_progress.h"   // (StartupView, version_text: the start-up screen)
@@ -58,7 +60,8 @@
 #include "menu_rows.h"   // (which dependent rows show: row_shown)
 #include "menu_restart.h"
 #include "present_mode.h"
-#include "lowend_rule.h"   // (the Volumetric fog row and the first-start rule for low-end GPUs)
+#include "lowend_rule.h"
+#include "lowend_measure.h"   // (the measure that decides whether an integrated GPU is too weak; the Volumetric fog row and the first-start rule)
 #ifndef HOOKSHOT_VERSION   // (nx2/build.py gives it to this file: nx2/version.py)
 #define HOOKSHOT_VERSION "unknown"
 #endif
@@ -75,7 +78,8 @@ enum MenuTab {
     TAB_GAMEPLAY = 1,
     TAB_CONTROLS = 2,
     TAB_DEBUG = 3,   // (the OoT debug tools of #785, a tab of their own)
-    TAB_COUNT = 4,
+    TAB_MODS = 4,    // (the mod manager: installed mods and GameBanana's library, gpu/vk/modmenu.h)
+    TAB_COUNT = 5,
     TAB_MOTION = TAB_COUNT    // (hookshot: not a tab of the strip, the Motion page that the Controls tab's Motion row
                               // opens: one past the strip's tabs, so a tab added before TAB_COUNT moves it along)
 };
@@ -114,6 +118,7 @@ const char* tx_framegen(int v) {
     return t[std::clamp(fgr::clamp(framegen_by_now(), dlss_fg_most(), std::clamp(v, 0, 8)), 0, 8)];
 }
 const char* tx_onoff(int v) { return v ? "On" : "Off"; }
+const char* tx_sprint(int v) { return v == 1 ? "Hold" : v == 2 ? "Toggle" : "Off"; }   // (Sprint with L3: 0 Off, 1 Hold, 2 Toggle)
 const char* tx_framegen_by(int v) {
     static const char* t[fgr::kBy] = {"Built-in / AMD FSR 3.1", "NVIDIA DLSS FG", "AMD FSR 3.1 FG", "AMD FSR 4 FG"};
     return t[std::clamp(v, 0, fgr::kBy - 1)];
@@ -528,6 +533,12 @@ const char* hn_hud_layout(int v, int variant) {
     if (variant < 0) return env && *env ? held : t[v ? 1 : 0];
     return variant == 0 ? t[v ? 1 : 0] : variant == 1 && env && *env ? held : nullptr;
 }
+const char* tx_multiplayer(int v) { return v == 1 ? "Host" : v == 2 ? "Join" : "Off"; }
+const char* tx_multiplayer_port(int v) {
+    static char buf[16];
+    snprintf(buf, sizeof buf, "%d", 47500 + std::min(std::max(v, 0), 9));
+    return buf;
+}
 const char* tx_prompts(int v) {
     static const char* t[HOS_PROMPT_N + 1] = {"Auto", "Switch", "Xbox", "PlayStation 4", "PlayStation 5", "Steam Deck",
                                               "Keyboard"};
@@ -659,6 +670,44 @@ const char* hn_mic(int v, int variant) {
     if (variant > 1) return nullptr;
     return missing ? "Not plugged in: Default stands in until it is back." : "This microphone, by its name. A change applies at once.";
 }
+// (heylisten) the Output device row: Default (the system's default output, followed as it changes) or one of the host's outputs
+// (host/nn_audio.c), by its friendly name, told to the host by its id (host->out_select) whenever it changes; it applies at
+// once. The chosen one is kept by its id (output_device_id=, cut to kMicNameKept as the microphone's name is) and its name
+// (output_device_name=, for display), also while it is unplugged: the row then has one more entry, "<name> (not connected)",
+// the host lets Default stand in (with a log line) and tries it again when the menu opens. Where the host cannot list them (Linux:
+// the sound goes to SDL's default device) the row has Default only
+constexpr int kMaxOuts = 16;
+std::string out_want_id;     // (the chosen output's id, cut; empty: Default chosen)
+std::string out_want_name;   // (its name when it was chosen, cut: shown while it is not connected)
+bool out_missing = false;    // (out_want_id is not listed: the row's last entry, 1 + out_listed, stands for it)
+int out_listed = 0;          // (the outputs as the host last listed them)
+bool can_out() { return host && host->out_count && host->out_name && host->out_id && host->out_select; }
+const char* tx_out(int v) {
+    static char buf[160];
+    if (v <= 0) return "Default";
+    if (out_missing && v == 1 + out_listed) {
+        const int room = (int)sizeof buf - (int)sizeof " (not connected)";
+        snprintf(buf, (size_t)room + 1, "%s", out_want_name.empty() ? "Output device" : out_want_name.c_str());
+        utf8_whole(buf);
+        strcat(buf, " (not connected)");
+        return buf;
+    }
+    const char* n = can_out() ? host->out_name(v - 1) : "";
+    snprintf(buf, sizeof buf, "%s", n && *n ? n : "Output device");
+    utf8_whole(buf);
+    return buf;
+}
+/// The Output device row: Default, an output of the list, or the chosen one while it is unplugged (variant 1)
+const char* hn_out(int v, int variant) {
+    if (v <= 0)
+        return variant <= 0 ? "The system's default output device, followed as it changes. The list of other outputs is on "
+                              "Windows only; on Linux the system's sound settings choose the device."
+                            : nullptr;
+    const bool missing = variant < 0 ? out_missing && v == 1 + out_listed : variant == 1;
+    if (variant > 1) return nullptr;
+    return missing ? "Not plugged in: Default stands in until it is back (open this menu again to try it)."
+                   : "This output device. A change applies at once, no restart.";
+}
 const char* tx_rumble(int v) { return v ? tx_percent(v) : "Off"; }
 // (hookshot) Menu size: how large the overlays are drawn (vk_ui.h unit); Auto is Large in fullscreen at 1080 lines and up while
 // a controller is the menu's input, else Medium
@@ -692,17 +741,23 @@ const char* tx_robust(int v) {
     static const char* t[] = {"Auto", "Off", "On"};
     return (unsigned)v < 3 ? t[v] : t[0];
 }
+const char* tx_tex_res(int v) { return v ? "Low" : "High"; }
+MENU_HINTS(hn_tex_res, 0,
+           "Every level of the game's textures: the sharpest picture, and the most video memory.",
+           "The largest textures lose their top level, a quarter of their size: about 30-40% less video memory in Hyrule Field and "
+           "the Market, for cards of 6 GB and less that run out of it (missing icons and text, noise). Rendered images are not touched.")
 const char* tx_preset(int v) {
-    static const char* t[] = {"Custom", "Minimum (4GB)", "Low (6GB)", "Balanced (8GB)", "High (12GB)", "Ultra (16GB+)"};
-    return t[std::min(std::max(v, 0), 5)];
+    static const char* t[] = {"Custom", "Lowest (integrated GPU)", "Minimum (4GB)", "Low (6GB)", "Balanced (8GB)", "High (12GB)", "Ultra (16GB+)"};
+    return t[std::min(std::max(v, 0), 6)];
 }
 void sync_preset_budgets(int p) {
     switch (p) {
-    case 1: opts.vram_mb = 2200;  opts.mirror_mb = 256;  break;
-    case 2: opts.vram_mb = 3600;  opts.mirror_mb = 512;  break;
-    case 3: opts.vram_mb = 4800;  opts.mirror_mb = 1024; break;
-    case 4: opts.vram_mb = 7500;  opts.mirror_mb = 2048; break;
-    case 5: opts.vram_mb = 11000; opts.mirror_mb = 3072; break;
+    case 1: opts.vram_mb = 2200;  opts.mirror_mb = 256;  break;   // (Lowest: Minimum's, the smallest there is)
+    case 2: opts.vram_mb = 2200;  opts.mirror_mb = 256;  break;
+    case 3: opts.vram_mb = 3600;  opts.mirror_mb = 512;  break;
+    case 4: opts.vram_mb = 4800;  opts.mirror_mb = 1024; break;
+    case 5: opts.vram_mb = 7500;  opts.mirror_mb = 2048; break;
+    case 6: opts.vram_mb = 11000; opts.mirror_mb = 3072; break;
     default: opts.vram_mb = 0;    opts.mirror_mb = 0;    break;
     }
 }
@@ -711,29 +766,35 @@ void sync_preset_budgets(int p) {
 // of the window and of the picture, on the slider's steps)
 void apply_preset(int p) {
     switch (p) {
-    case 1: // Minimum (4GB VRAM / iGPU)
+    case 1: // Lowest (a weak integrated GPU): Minimum's rows with the lowest of each (Render resolution 33%) and the Volumetric fog Off
+        // (the rule's rows: lowend_rule.h kResolution, kHandheld, kFog); the fog and the Handheld profile apply from the next start
+        opts.resolution = lowend_rule::kResolution; opts.upscale = 2; opts.sharpness = 30;
+        opts.pace = 1;    opts.realtime = 1; opts.handheld = lowend_rule::kHandheld; opts.fog = lowend_rule::kFog;
+        break;
+    case 2: // Minimum (4GB VRAM / iGPU)
         opts.resolution = 4; opts.upscale = 2; opts.sharpness = 30;
-        opts.pace = 1;    opts.realtime = 1; opts.handheld = 1;
+        opts.pace = 1;    opts.realtime = 1; opts.handheld = 1; opts.fog = 1;
         break;
-    case 2: // Low (6GB VRAM)
+    case 3: // Low (6GB VRAM)
         opts.resolution = 2; opts.upscale = 2; opts.sharpness = 30;
-        opts.pace = 1;    opts.realtime = 1; opts.handheld = 1;
+        opts.pace = 1;    opts.realtime = 1; opts.handheld = 1; opts.fog = 1;
         break;
-    case 3: // Balanced (8GB VRAM)
+    case 4: // Balanced (8GB VRAM)
         opts.resolution = 1; opts.upscale = 1; opts.sharpness = 30;
-        opts.pace = 1;    opts.realtime = 1; opts.handheld = 0;
+        opts.pace = 1;    opts.realtime = 1; opts.handheld = 0; opts.fog = 1;
         break;
-    case 4: // High (12GB VRAM)
+    case 5: // High (12GB VRAM)
         opts.resolution = 1; opts.upscale = 2; opts.sharpness = 40;
-        opts.pace = 1;    opts.realtime = 1; opts.handheld = 0;
+        opts.pace = 1;    opts.realtime = 1; opts.handheld = 0; opts.fog = 1;
         break;
-    case 5: // Ultra (16GB+ VRAM)
+    case 6: // Ultra (16GB+ VRAM)
         opts.resolution = 1; opts.upscale = 2; opts.sharpness = 50;
-        opts.pace = 1;    opts.realtime = 1; opts.handheld = 0;
+        opts.pace = 1;    opts.realtime = 1; opts.handheld = 0; opts.fog = 1;
         break;
     default:
         break;
     }
+    // (every preset sets the Volumetric fog too: On, as the game's default, but Lowest; the fog and the Handheld profile apply from the next start)
     // (the Upscaler and Frame generation are the player's: a preset never turns DLSS or made frames on or off. With DLSS
     // its resolution is DLSS's nearest mode)
     if (p > 0) opts.resolution = ur::snap(upscaler(), opts.resolution);
@@ -741,11 +802,13 @@ void apply_preset(int p) {
 }
 
 MENU_HINTS(hn_preset, 0, "Each row as you set it. Changing most rows yourself comes back to Custom.",
-           "Resolution 50% (with DLSS its nearest mode), Lanczos, Sharpness 30%, Handheld profile.",
-           "Resolution 75% (with DLSS its nearest mode), Lanczos, Sharpness 30%, Handheld profile.",
-           "Resolution 100% (with DLSS its nearest mode), Catmull-Rom, Sharpness 30%.",
-           "Resolution 100% (with DLSS its nearest mode), Lanczos, Sharpness 40%.",
-           "Resolution 100% (with DLSS its nearest mode), Lanczos, Sharpness 50%.")
+           "Resolution 33% (with DLSS its nearest mode), Lanczos, Sharpness 30%, Handheld profile, Volumetric fog Off. The Handheld profile and "
+           "the fog apply after a restart.",
+           "Resolution 50% (with DLSS its nearest mode), Lanczos, Sharpness 30%, Handheld profile. Volumetric fog On.",
+           "Resolution 75% (with DLSS its nearest mode), Lanczos, Sharpness 30%, Handheld profile. Volumetric fog On.",
+           "Resolution 100% (with DLSS its nearest mode), Catmull-Rom, Sharpness 30%. Volumetric fog On.",
+           "Resolution 100% (with DLSS its nearest mode), Lanczos, Sharpness 40%. Volumetric fog On.",
+           "Resolution 100% (with DLSS its nearest mode), Lanczos, Sharpness 50%. Volumetric fog On.")
 MENU_HINTS(hn_gpu, 0, "The best dedicated GPU.")
 /// The line about the Frame rate limit under a fixed multiplier (v: the value shown): what the game runs at and what is shown,
 /// or that the multiplier runs lower to keep the game's 20 frames a second. worst: the longest it can be (for the help's height)
@@ -879,6 +942,11 @@ const char* hn_sharpness(int v, int variant) {
     if (variant > 1) return nullptr;
     return with_dlss ? dlss : v == 0 ? "Off: the picture as it is." : nullptr;
 }
+// (HeyListen) the Lowest quality preset's first-start measure (lowend_rule.h): whether the question was asked once (the options file's
+// lowend_rule=1, kept by save(), read by menu_init)
+static bool lowend_marked;
+static bool lowend_touched;     // the player set the Quality preset or one of the rows it sets in this run
+static bool lowend_old_row;     // the options file has lowend_settings=1 (a build of 25 Nov with the row): menu_init reads it as the preset
 MENU_HINTS(hn_handheld, 0, "Docked: the Output resolution's size.", "Lower resolutions, lighter on the GPU.")
 MENU_HINTS(hn_ultrawide, 0, "The game's own shape.",
            "The camera takes the screen's shape, wider or narrower. The HUD keeps its 16:9 size, its corners at the "
@@ -905,16 +973,27 @@ MENU_HINTS(hn_pad_layout, 0, "The Switch's order: A on the right, B at the botto
            "A at the bottom (action and talk), B on the right, X on the left, Y at the top.",
            "A at the bottom, B on the right; X and Y as on the Switch.",
            "Bindings of your own, from the Controls page.")
-MENU_HINTS(hn_prompts, 0,
-           "Those of the first controller, from its name (SDL's). With none, the keyboard's (the Switch's with XInput "
-           "alone).",
+std::atomic<int> prompts_missing{0};   // (HL_OPT_PROMPTS_MISSING, pushed by host/prompts.c: the game folder has no prompts/ folder)
+const char* hn_prompts_text(int v, int variant);
+const char* hn_prompts(int v, int variant) {
+    // (no prompts/ folder: the row can change nothing, and the hint says why)
+    if (prompts_missing.load(std::memory_order_relaxed) && variant <= 0)
+        return "Changes nothing here: this game folder has no prompts folder (the Builder could not make it: it needs fontTools and "
+               "Pillow), so the game shows its own icons. Run the Builder again with them installed.";
+    return hn_prompts_text(v, variant);
+}
+MENU_HINTS(hn_prompts_text, 0,
+           "Follows what you play with: a controller's (from its name, SDL's), or the keyboard's once you use its keys. "
+           "At the start, the first controller's; with none, the keyboard's (an Xbox's with XInput alone).",
            "The Switch's buttons.", "An Xbox controller's.", "A PlayStation 4 controller's.", "A PlayStation 5 controller's.",
            "A Steam Deck's.", "The keys and mouse buttons your controls put each action on.")
 
 Row rows[] = {
     // Graphics (the Upscaler in every build: it always has the game's own and Off)
-    {TAB_GRAPHICS, "Quality preset", &opts.preset, 0, 5, 1, tx_preset,
-     "Sets the scaling rows and memory limits for a GPU with that much memory. The Upscaler and Frame generation stay yours.",
+    {TAB_GRAPHICS, "Quality preset", &opts.preset, 0, 6, 1, tx_preset,
+     "Sets the scaling rows and memory limits for a GPU with that much memory; Lowest is for a weak integrated GPU. The Upscaler and Frame "
+     "generation stay yours. On an integrated GPU the game picks Lowest once by itself if it runs under 20 fps (measured after 15 seconds of "
+     "play); HL_LOWEND=0 in the environment stops that, HL_LOWEND=1 chooses it for one run.",
      hn_preset},
     {TAB_GRAPHICS, "Fullscreen", &opts.fullscreen, 0, 1, 1, tx_onoff,
      "Fills the whole screen with the game, without the window's border. The same as F11.", nullptr, false, true},
@@ -944,7 +1023,7 @@ Row rows[] = {
     {TAB_GRAPHICS, "Frame generation by", &opts.framegen_by, 0, fgr::kBy - 1, 1, tx_framegen_by,
      "Who makes the made frames, and so how many the Frame generation row offers. NVIDIA DLSS Frame Generation (RTX 40 and newer, "
      "with a temporal Upscaler) is off unless chosen here. AMD FSR 4 FG (a Radeon RX 9000, 2x) is a choice only where AMD's own runtime "
-     "says it runs on this GPU, and is not tested on real hardware yet. Changing it keeps the multiplier within what the new mode makes.",
+     "says it runs on this GPU (the Builder's AMD FSR 4 box fetches it: if it is missing, run the Builder again with the box ticked), and is not tested on real hardware yet. Changing it keeps the multiplier within what the new mode makes.",
      hn_framegen_by, false, true},
     {TAB_GRAPHICS, "Frame generation", &opts.framegen, 0, 8, 1, tx_framegen,
      "Makes frames between the game's own, for smoother motion, at a little input delay. Fast motion or camera cuts can "
@@ -1032,10 +1111,11 @@ Row rows[] = {
     {TAB_GRAPHICS, "Sharpness", &opts.sharpness, 0, 100, 10, tx_percent,
      "Sharpens the picture as it goes to the window, with any filter. Too much shows halos around edges.", hn_sharpness},
     {TAB_GRAPHICS, "Handheld profile", &opts.handheld, 0, 1, 1, tx_onoff,
-     "Runs the game as if the console were undocked. Applies after a restart.", hn_handheld, true},
+     "Runs the game as if the console were undocked: the game is told, as a console tells it, and changes at once. The size of its "
+     "picture follows after a restart.", hn_handheld},
     {TAB_GRAPHICS, "Volumetric fog", &opts.fog, 0, 1, 1, tx_onoff,
      "The haze in the distance and the mist of the forests. Off is lighter on the GPU (about an eighth of the frame on integrated "
-     "graphics, a few percent on a graphics card) and shows the distance crisper. Applies after a restart.", nullptr, true},
+     "graphics, a few percent on a graphics card) and shows the distance crisper. Applies at once.", nullptr},
     {TAB_GRAPHICS, "Ultrawide", &opts.ultrawide, 0, 1, 1, tx_ultrawide,
      "The camera's shape on a screen wider or narrower than 16:9 (4:3, 16:10). Applies after a restart.", hn_ultrawide, true},
     {TAB_GRAPHICS, "HUD layout", &opts.hud_layout, 0, 1, 1, tx_hud_layout,
@@ -1044,6 +1124,9 @@ Row rows[] = {
     {TAB_GRAPHICS, "Robust buffers", &opts.robust, 0, 2, 1, tx_robust,
      "Bounds-checked buffer reads: a read past a buffer's end is dropped instead of stopping the GPU. Applies after a "
      "restart.", hn_robust, true},
+    {TAB_GRAPHICS, "Texture resolution", &opts.tex_low, 0, 1, 1, tx_tex_res,
+     "How sharp the game's large textures are. Low keeps cards with little video memory inside it. Applies after a restart.",
+     hn_tex_res, true, true},
 
     // Gameplay
     {TAB_GAMEPLAY, "FPS counter", &opts.show_fps, 0, 2, 1, tx_perf,
@@ -1055,11 +1138,16 @@ Row rows[] = {
      hn_speed},
     {TAB_GAMEPLAY, "Text speed", &opts.text_speed, 0, 3, 1, tx_text_speed,
      "How fast the letters of dialogue and other messages appear.", hn_text_speed},
+    {TAB_GAMEPLAY, "Volume", &opts.volume, 0, 100, 5, tx_percent,   // (after Hookshot 2c87e357: host/nn_audio.c, HL_OPT_VOLUME)
+     "The game's sound: music, effects and voices together. 0% mutes it.", nullptr, false, true},
     {TAB_GAMEPLAY, "Audio output", &opts.audio_output, 0, 2, 1, tx_audio_output,
      "The speakers the game mixes its sound for. Applies after a restart.", hn_audio_output, true, true},
     {TAB_GAMEPLAY, "Microphone", &opts.mic, 0, 2 + kMaxMics, 1, tx_mic,
      "What the ocarina hears when the game's microphone option is on (playing an instrument, or humming).", hn_mic, false,
      true},
+    {TAB_GAMEPLAY, "Output device", &opts.out_dev, 0, 1 + kMaxOuts, 1, tx_out,
+     "The device the game's sound plays on. Default follows the system's default output. A change applies at once.", hn_out,
+     false, true},
     {TAB_GAMEPLAY, "Skip title screen", &opts.skip_title, 0, 1, 1, tx_onoff,   // (HL_OPT_SKIP_TITLE, vk_opt_ids.h, host/oot_autoload.c)
      "Starts a launch with the most recent saved game: presses through the title screen and its file list. Does nothing "
      "until the game has a save. Applies after a restart.", nullptr, true, true},
@@ -1085,10 +1173,19 @@ Row rows[] = {
      "Off by default: after a crash a window asks what to do. On: the crash report (the error, your PC's hardware, the end of the "
      "log, the settings, with your home folder, user name, every folder path and device names taken out) is sent at once, without "
      "the window; if it cannot be sent the window shows as usual. Your report is published on the project's GitHub (issue #55) and "
-     "Discord, without your user name or folders.", hn_telemetry, false, true},
+     "Discord, without your user name or folders. It holds the crash's place and the registers' values (any th"
+     "at look like text are masked), the map and the time played, the PC's GPU, driver, CPU, RAM and memory use, the log's last lines, the settings and the switches of hookshot_env.txt; never saves, game files or memory.", hn_telemetry, false, true},
     {TAB_GAMEPLAY, "Discord status", &opts.discord, 0, 1, 1, tx_onoff,
      "Shows \"Playing Hookshot\" and the time played in your Discord status, while Discord runs on this PC.", nullptr, false,
      true},
+    {TAB_GAMEPLAY, "Multiplayer (experimental)", &opts.multiplayer, 0, 2, 1, tx_multiplayer,
+     "Off by default. Host: this game waits for other players on a UDP port. Join: this game connects to a host. No server of ours "
+     "and no account: players on one network, or a port the host opens himself. Only the other players' Link is shared (where he "
+     "stands, which way, his animation); nothing else is synced. The host's address and the shared passphrase are lines of "
+     "hookshot_options.ini (multiplayer_address=, multiplayer_passphrase=); the same words on every game or the packets are dropped. "
+     "Applies after a restart.", nullptr, true, true},
+    {TAB_GAMEPLAY, "Multiplayer port", &opts.multiplayer_port, 0, 9, 1, tx_multiplayer_port,
+     "The UDP port of the session: 47500 to 47509 (the host listens on it, a guest connects to it). Applies after a restart.", nullptr, true, true},
     {TAB_GAMEPLAY, "Check for updates", &opts.update_check, 0, 1, 1, tx_onoff,   // (host/hos_update.c reads update_check= from the options file at the start)
      "On (the default): at the start of a game you started yourself, a short look for a newer HeyListen release, and a window "
      "that offers to update, keep your version or skip that version. Nothing is asked when you are offline, and when the launcher "
@@ -1099,13 +1196,15 @@ Row rows[] = {
     {TAB_CONTROLS, "Layout preset", &opts.pad_layout, 0, 3, 1, tx_pad_layout,
      "Which face button is which. Binding one yourself on the Controls page makes it Custom.", hn_pad_layout},
     {TAB_CONTROLS, "Button prompts", &opts.prompts, 0, HOS_PROMPT_N, 1, tx_prompts,
-     "The button icons the game shows, in its texts and menus: those of this controller, for the buttons your controls "
-     "put each action on.", hn_prompts, true, true},
+     "The button icons the game shows, in its texts, menus and the ocarina's notes: those of this controller or the keyboard, for "
+     "the buttons your controls put each action on. Applies at once, no restart; a mod's own icon files keep theirs.", hn_prompts, false, true},
     {TAB_CONTROLS, "Controller in background", &opts.pad_background, 0, 1, 1, tx_onoff,
      "Whether the controller plays the game while another window has the focus.", hn_background},
-    {TAB_CONTROLS, "Sprint with L3", &opts.sprint, 0, 1, 1, tx_onoff,   // (HL_OPT_SPRINT, vk_opt_ids.h, host/oot_sprint.c; saved as sprint_with_l3)
-     "Off (the default): the left stick's press is the game's own LS. On: while it is pressed Link runs with the game's own fast "
-     "run, the one that follows a roll while A is held, without the roll, until he stops, rolls or targets. Any input bound to the "
+    {TAB_CONTROLS, "Sprint with L3", &opts.sprint, 0, 2, 1, tx_sprint,   // (HL_OPT_SPRINT, vk_opt_ids.h, host/oot_sprint.c; saved as sprint_with_l3)
+     "Off (the default): the left stick's press is the game's own LS. Hold: while it is pressed Link runs with the game's own fast "
+     "run, the one that follows a roll while A is held, without the roll, until he stops, rolls or targets. Toggle: one click "
+     "starts that run, which goes on without holding and ends when the left stick is back at rest, on another click, or when "
+     "he targets, a menu or a cutscene opens, or he does something else. Any input bound to the "
      "game's LS counts, the keyboard's too. The game no longer gets that press as LS, except one that begins in a conversation or "
      "a cutscene, which still hides the text box. A is untouched: tapping it still rolls. Ported from Longshot (llun, kendowashere).",
      nullptr, false, true},
@@ -1303,6 +1402,7 @@ constexpr ItemSections make_item_sections() {
     return r;
 }
 constexpr ItemSections item_sections = make_item_sections();
+std::atomic<int> prompts_live{0};   // (HL_PROMPTS_LIVE_* bits, pushed by host/prompts.c: what a new face of the Button prompts reaches while the game runs)
 std::atomic<int> item_counts[kItems];   // (-1 until the game side reports: OOT_CHEAT_ITEM_BASE + i)
 int item_choice = 0, item_scroll = 0;
 constexpr int kCheatRows = 11;   // (the debug tools' rows: Row::cheat 0 to 10)
@@ -1330,7 +1430,7 @@ const char* cheat_confirm(int i) {
 constexpr int kRows = sizeof rows / sizeof rows[0];
 
 int cur_tab = TAB_GRAPHICS;
-int tab_selected[TAB_COUNT + 1] = {0, 0, 0, 0, 0};   // (and the Motion page's)
+int tab_selected[TAB_COUNT + 1] = {0, 0, 0, 0, 0, 0};   // (and the Motion page's)
 bool is_motion_row(const Row& r) { return r.tab == TAB_CONTROLS && !r.value && !strcmp(r.name, "Motion"); }
 // (HeyListen, after Longshot 79a34381) the Graphics tab's PsychoV35 reset all: an action, not a page
 bool is_psychov35_reset_row(const Row& r) { return !r.value && r.tab == TAB_GRAPHICS && !strcmp(r.name, "PsychoV35 reset all"); }
@@ -1449,9 +1549,9 @@ constexpr int64_t kMarqueeStep = 150000000LL, kMarqueeRest = 1200000000LL;   // 
 int hover_tab = -1;
 int drag_row = -1;
 bool mouse_read = false;   // (the menu has read the mouse since it opened)
-bool is_slider(const Row& r) { return (!strncmp(r.name, "PsychoV35 ", 10) && r.hi > 2) || r.value == &opts.sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y; }
+bool is_slider(const Row& r) { return (!strncmp(r.name, "PsychoV35 ", 10) && r.hi > 2) || r.value == &opts.sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume; }
 /// (a scale: the arrows and a click stop at its ends; Rumble strength would go from Off to its strongest)
-bool stops_at_ends(const Row& r) { return (!strncmp(r.name, "PsychoV35 ", 10) && r.hi > 2) || r.value == &opts.mouse_sens || r.value == &opts.rumble || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y; }
+bool stops_at_ends(const Row& r) { return (!strncmp(r.name, "PsychoV35 ", 10) && r.hi > 2) || r.value == &opts.mouse_sens || r.value == &opts.rumble || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume; }
 /// (the ini's Rumble strength on the menu's steps: 0 to 150, the nearest 25)
 int rumble_step(int v) { return (std::min(std::max(v, 0), 150) + 12) / 25 * 25; }
 std::string ini_path() {
@@ -1472,6 +1572,8 @@ const char* ini_key(const Row& r) {
     if (r.value == &opts.vsync) return "vsync";
     if (r.value == &opts.vsync_mode) return "vsync_mode";
     if (r.value == &opts.vrr) return "vrr";
+    if (r.value == &opts.multiplayer) return "multiplayer";   // (host/hl_coop.c reads it with multiplayer_port=, _address=, _passphrase= from the options file)
+    if (r.value == &opts.multiplayer_port) return "multiplayer_port";
     if (r.value == &opts.update_check) return "update_check";   // (host/hos_update.c reads it, and writes it for "Never ask again")
     static char k[32];
     size_t n = 0;
@@ -1564,9 +1666,59 @@ void mic_chosen() {
     mic_row_ends();
     mic_tell_host();
 }
+// (heylisten) the Output device row's choice to the host: Default, or the output by its id (the kept one while it is not listed)
+void out_tell_host() {
+    if (!can_out()) return;
+    if (opts.out_dev <= 0) host->out_select(0, "", "");
+    else if (out_missing && opts.out_dev == 1 + out_listed) host->out_select(1, out_want_id.c_str(), out_want_name.c_str());
+    else host->out_select(1, host->out_id(opts.out_dev - 1), host->out_name(opts.out_dev - 1));
+}
+void out_row_ends() {
+    for (Row& r : rows)
+        if (r.value == &opts.out_dev) r.hi = out_listed + (out_missing ? 1 : 0);
+}
+// (heylisten) the outputs listed again (one plugged in since shows up), the row on out_want_id's: by its id, never by its place,
+// else its "(not connected)" entry. The host is told again: a device that was given up for is tried again
+void refresh_outs() {
+    out_listed = 0, out_missing = false;
+    if (!can_out()) {
+        opts.out_dev = 0;
+        out_row_ends();
+        return;
+    }
+    const int found = host->out_count();
+    if (found < 0) {   // (no list here: Default only; the kept choice stays in the ini, as another system's)
+        opts.out_dev = 0;
+        out_row_ends();
+        return;
+    }
+    out_listed = std::min(found, kMaxOuts);
+    int at = -1;
+    if (!out_want_id.empty()) {
+        for (int i = 0; i < out_listed && at < 0; i++)
+            if (mic_key(host->out_id(i)) == out_want_id) at = i;
+        opts.out_dev = at >= 0 ? at + 1 : 1 + out_listed;
+        if (at >= 0) out_want_name = mic_key(host->out_name(at));   // (a renamed device shows, and is kept, under its new name)
+    } else {
+        opts.out_dev = 0;
+    }
+    out_missing = !out_want_id.empty() && at < 0;
+    out_row_ends();
+    out_tell_host();
+}
+// (the row changed by the player: the choice is this one, by its id)
+void out_chosen() {
+    if (opts.out_dev >= 1 && !(out_missing && opts.out_dev == 1 + out_listed)) {
+        out_want_id = mic_key(host->out_id(opts.out_dev - 1)), out_want_name = mic_key(host->out_name(opts.out_dev - 1));
+        out_missing = false;
+    } else if (opts.out_dev < 1) {
+        out_want_id.clear(), out_want_name.clear(), out_missing = false;
+    }
+    out_row_ends();
+    out_tell_host();
+}
 // (HeyListen) the options file's lowend_rule line: the low-end rule was applied once (menu_first_run_lowend), never again: the
 // player's choices stay theirs. Kept by save()
-[[maybe_unused]] static bool lowend_marked;   // (unused where a test cuts save() out alone)
 void save() {
     // (hookshot) the lines that are not the menu's are kept: the controls, pad_ and key_ (host/nn_hid.c)
     // (and every other line the menu does not write, such as discord_app_id=: they were dropped at the next save)
@@ -1581,7 +1733,9 @@ void save() {
             const char* eq = strchr(line, '=');
             if (!eq || eq == line) continue;
             const std::string key(line, (size_t)(eq - line));
-            bool mine = key == "microphone_device" || key == "options_version" || key == "lowend_rule";
+            // (lowend_settings and lowend_prev_*: the Low-end settings row's lines of a build of 25 Nov, dropped here)
+            bool mine = key == "microphone_device" || key == "output_device_id" || key == "output_device_name" || key == "options_version" || key == "lowend_rule" || key == "lowend_settings" ||
+                        !key.compare(0, strlen(lowend_rule::kPrevPrefix), lowend_rule::kPrevPrefix);
             for (const Row& r : rows)
                 if (!mine && r.value && key == ini_key(r)) mine = true;
             if (!mine) others += line, others += others.back() == '\n' ? "" : "\n";
@@ -1600,10 +1754,13 @@ void save() {
         for (const Row& r : rows)
             if (r.value) put("%s=%d\n", ini_key(r), *r.value);
         if (!mic_want.empty()) put("microphone_device=%s\n", mic_want.c_str());   // (hookshot: also while it is unplugged)
+        if (!out_want_id.empty())   // (heylisten: the same)
+            put("output_device_id=%s\noutput_device_name=%s\n", out_want_id.c_str(), out_want_name.c_str());
         // (2: game_speed below 2 was only ever the old default, see menu_init; 3: the mouse's buttons are bindings, see
         // host/nn_hid.c binds_load)
-        put("options_version=3\n");
-        if (lowend_marked) put("lowend_rule=1\n");   // (menu_first_run_lowend)
+        // (4: the Quality preset has Lowest at 1, so Minimum to Ultra are 2 to 6: menu_init moves a saved one)
+        put("options_version=4\n");
+        if (lowend_marked) put("lowend_rule=1\n");   // (menu_first_run_lowend: the first start did it once)
         out += others;
         if (!can_bind()) out += kept;
         for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (the keys-only controls, HOS_KEY_*, have no pad_ line)
@@ -1663,6 +1820,10 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
     // becomes 6x, AMD FSR 3.1 2x, Auto with either 2x)
     if (r.value == &opts.framegen_by) opts.framegen = fgr::on_mode_change(framegen_by_now(), dlss_fg_most(), opts.framegen);
     if (r.value == &opts.mic && can_mic()) mic_chosen();   // (hookshot)
+    if (r.value == &opts.preset || r.value == &opts.resolution || r.value == &opts.handheld || r.value == &opts.fog || r.value == &opts.upscale ||
+        r.value == &opts.sharpness || r.value == &opts.pace || r.value == &opts.realtime)
+        lowend_touched = true;   // (the measure leaves the player's choices alone)
+    if (r.value == &opts.out_dev && can_out()) out_chosen();   // (heylisten)
     {   // (a row that takes a restart, or a preset that sets one: asked again at the next close)
         int now[mr::kMax];
         restart_values(now);
@@ -2056,12 +2217,14 @@ std::string restart_line(ui::Ctx& c, float px, float width) {
     return line;
 }
 
+#include "vk_menu_mods.h"   // (the Mods tab's page: draw_mods_page)
+
 void draw_options(ui::Ctx& c) {
     const float s = c.s, hh = banner_h(c);
     ui::banner(c, hh);
     // the tabs in the banner: dark ink on the tan, the shown one light on a dark inset; the tab keys at their ends (a click there
     // is the previous or the next tab)
-    const char* const tab_titles[TAB_COUNT] = {"Graphics", "Gameplay", "Controls", "Debug"};
+    const char* const tab_titles[TAB_COUNT] = {"Graphics", "Gameplay", "Controls", "Debug", "Mods"};
     float tw[TAB_COUNT], total = 0;
     for (int i = 0; i < TAB_COUNT; i++) tw[i] = ui::size_of(c.f.heading, 23 * s, tab_titles[i]).x + 56 * s, total += tw[i];
     float x = (c.w - total) * 0.5f;
@@ -2093,6 +2256,10 @@ void draw_options(ui::Ctx& c) {
         const float room = (c.w - total) * 0.5f - 60 * s - c.safe;
         if (ui::size_of(c.f.body, 15 * s, ver.c_str()).x > room && ver.find(" (") != std::string::npos) ver.resize(ver.find(" ("));
         if (ui::size_of(c.f.body, 15 * s, ver.c_str()).x <= room) ui::text_mid(c, c.f.body, 15 * s, c.safe, ty, ui::kBannerInk, ver.c_str());
+    }
+    if (cur_tab == TAB_MODS) {   // (its own page: no rows of the table)
+        draw_mods_page(c, hh);
+        return;
     }
     // the rows, in the column; the help beside it
     float cx0, cx1, hx0, hx1;
@@ -2211,7 +2378,7 @@ void draw_controls(ui::Ctx& c) {
                                            "this menu. Home, Select and Start together, the touchpad click, Insert and F1 work too. "
                                            "A combination held does not reach the game. Enter binds it, Delete clears it."
                                   : "Which gamepad button and which keys press each of the Switch's buttons. Enter binds the one "
-                                    "selected; Delete clears it. The game's button icons follow after a restart.";
+                                    "selected; Delete clears it. The game's button icons follow at once, with no restart.";
     const char* hint = page_row ? (page_row->hint ? page_row->hint(*page_row->value, -1) : nullptr)
                                 : "Gamepad: the D-pad moves, A binds, B goes back.";
     float bottom = std::min(c.h - c.safe, bar_top) - 10 * s;   // (the rows end above the prompts)
@@ -2575,14 +2742,15 @@ int evil_hd_now() {
     }
     return opts.evil_hd != 0;
 }
-bool fog_runs() {
-    static const bool on = [] {
-        const bool v = lowend_rule::fog_on(env_int("RX_VK_FOG"), opts.fog);
-        logf("vk: volumetric fog %s%s", v ? "on" : "off", env_int("RX_VK_FOG") >= 0 ? " (RX_VK_FOG)" : " (the Volumetric fog row)");
-        return v;
-    }();
-    return on;
+bool fog_runs() {   // (asked at each fog dispatch: the row applies at once; RX_VK_FOG, read once, stands over it)
+    static const int env = env_int("RX_VK_FOG");
+    const bool v = lowend_rule::fog_on(env, opts.fog);
+    static std::atomic<int> last{-1};
+    if (last.exchange(v) != (int)v) logf("vk: volumetric fog %s%s", v ? "on" : "off", env >= 0 ? " (RX_VK_FOG)" : " (the Volumetric fog row)");
+    return v;
 }
+static std::atomic<bool> options_read{false};   // (set at the end of menu_init: the rows hold the options file's values)
+int menu_handheld_now() { return options_read.load(std::memory_order_acquire) ? opts.handheld != 0 : -1; }
 static bool lowend_mirror;
 bool lowend_mirror_not_wait() { return lowend_mirror; }
 /// The options file with only these keys' lines rewritten (lowend_rule.h ini_put_text: every other line and the file's line
@@ -2597,32 +2765,98 @@ static void ini_put_only(const std::vector<std::pair<std::string, int>>& keys) {
     const std::string out = lowend_rule::ini_put_text(in, keys);
     hos_atomic_write(ini_path().c_str(), out.data(), out.size());
 }
+static lowend_rule::Probe lowend_probe;
+static std::atomic<bool> lowend_probing{false};
+static double lowend_fake_fps = -1;   // (HL_LOWEND_TEST: a test hook)
+/// The Lowest preset chosen, now (apply_preset: its rows and the memory limits), and the file written in place when save_it: only the lines
+/// of the rows the preset sets, the preset's own and the rule's (every other line stays as it is)
+static void lowend_turn_on(bool save_it) {
+    opts.preset = 1;
+    apply_preset(1);
+    if (!save_it) return;
+    lowend_marked = true;
+    std::vector<std::pair<std::string, int>> keys;
+    int* const set[] = {&opts.preset, &opts.resolution, &opts.upscale, &opts.sharpness, &opts.pace, &opts.realtime, &opts.handheld, &opts.fog};
+    for (int* v : set)
+        for (const Row& r : rows)
+            if (r.value == v) keys.push_back({ini_key(r), *v});
+    keys.push_back({"options_version", 4});   // (the preset's number is the one of version 4: menu_init)
+    keys.push_back({"lowend_rule", 1});
+    ini_put_only(keys);
+}
 void menu_first_run_lowend(uint32_t vendor_id, bool integrated, bool mesh_shader) {
-    const bool gpu = lowend_rule::lowend_gpu(integrated, mesh_shader);
     lowend_mirror = lowend_rule::mirror_not_wait(vendor_id, integrated, mesh_shader);
-    const lowend_rule::Apply a = lowend_rule::first_start(env_int("HL_LOWEND"), lowend_marked, gpu);
+    const char* test = getenv("HL_LOWEND_TEST");   // (test hook: "fps[,skip s,window s]": the measure runs on any GPU, with this rate in place of the measured one)
+    if (test && *test) {
+        double skip = lowend_probe.skip_s, win = lowend_probe.window_s;
+        lowend_fake_fps = atof(test);
+        if (const char* c = strchr(test, ',')) {
+            skip = atof(c + 1);
+            if (const char* d = strchr(c + 1, ',')) win = atof(d + 1);
+        }
+        lowend_probe.skip_s = skip, lowend_probe.window_s = win;
+        integrated = true;
+    }
+    if (const char* t = getenv("HL_LOWEND_FPS"); t && atof(t) > 0) lowend_probe.threshold = atof(t);   // (the threshold, frames a second)
+    const Options dflt;   // (untouched: the preset and the rows it sets are what a new options file has)
+    const bool untouched = opts.preset == dflt.preset && opts.resolution == dflt.resolution && opts.handheld == dflt.handheld && opts.fog == dflt.fog &&
+                           opts.upscale == dflt.upscale && opts.sharpness == dflt.sharpness && opts.pace == dflt.pace && opts.realtime == dflt.realtime;
+    const lowend_rule::Apply a = lowend_rule::first_start(env_int("HL_LOWEND"), lowend_marked, integrated, untouched);
+    const char* why = mesh_shader ? "with mesh shaders" : "no mesh shaders";
     if (a == lowend_rule::NONE) {
-        if (gpu) logf("vk: low-end GPU (integrated, no mesh shaders): %s",
-                      lowend_marked ? "the low-end settings were applied once (lowend_rule=1 in the options file): the rows stay as set"
-                                    : "the rows stay as set (HL_LOWEND=0)");
+        if (integrated) logf("vk: integrated GPU (%s): the Lowest preset's measure: %s", why,
+                             env_int("HL_LOWEND") == 0 ? "not measured (HL_LOWEND=0)"
+                             : lowend_marked ? "made once already (lowend_rule=1 in the options file): the Quality preset stays as set"
+                                             : "the Quality preset or the rows it sets are the player's: not measured");
         return;
     }
-    // (only the three rows, as the player would set them; the Quality preset row and every other row stay as they are)
-    opts.resolution = ur::snap(upscaler(), lowend_rule::kResolution);
-    opts.handheld = lowend_rule::kHandheld;
-    opts.fog = lowend_rule::kFog;
-    if (a == lowend_rule::APPLY_AND_SAVE) {
-        lowend_marked = true;
-        Row* res = nullptr;
-        for (Row& r : rows)
-            if (r.value == &opts.resolution) res = &r;
-        ini_put_only({{res ? ini_key(*res) : "resolution", opts.resolution}, {"handheld_profile", opts.handheld},
-                      {"volumetric_fog", opts.fog}, {"lowend_rule", 1}});
+    if (a == lowend_rule::PROBE) {
+        lowend_probing.store(true, std::memory_order_relaxed);
+        logf("vk: integrated GPU (%s): the frames of play are measured (%.0f s after play begins, over %.0f s, under %.0f fps the Quality "
+             "preset turns to Lowest (integrated GPU))%s", why, lowend_probe.skip_s, lowend_probe.window_s, lowend_probe.threshold,
+             lowend_fake_fps >= 0 ? "; HL_LOWEND_TEST gives it a rate" : "");
+        return;
     }
-    logf("vk: low-end GPU (integrated, no mesh shaders)%s: Render resolution %d%%, Volumetric fog off, the handheld profile (from "
-         "the next start: the game asks for it before the GPU is known)%s; nothing else changed, the Insert menu changes them back",
-         a == lowend_rule::APPLY_THIS_RUN ? ", HL_LOWEND=1" : "", ur::percent(opts.resolution),
-         a == lowend_rule::APPLY_AND_SAVE ? "; saved to the options file (those rows only)" : "; for this run only (nothing saved)");
+    // (HL_LOWEND=1: the Lowest preset for this run only, on any GPU; nothing saved)
+    lowend_turn_on(false);
+    logf("vk: HL_LOWEND=1: the Quality preset Lowest (integrated GPU) for this run only: Render resolution %d%%, Volumetric fog off, the "
+         "handheld profile (from the next start: the game asks for it before the GPU is known); nothing saved", ur::percent(opts.resolution));
+}
+/// A frame was shown (menu_note_frame): feeds the measure while it runs; at its end the row turns On or the question is closed
+static void lowend_probe_frame() {
+    if (!lowend_probing.load(std::memory_order_relaxed)) return;
+    const bool on = host && host->play_on && host->play_on();
+    if (lowend_probe.feed(prof_now(), on) == lowend_rule::PENDING) return;
+    lowend_probing.store(false, std::memory_order_relaxed);
+    const double fps = lowend_fake_fps >= 0 ? lowend_fake_fps : lowend_probe.fps;
+    if (lowend_rule::weak(fps, lowend_probe.threshold) && !lowend_touched) {
+        lowend_turn_on(true);
+        logf("vk: integrated GPU measured at %.1f fps over %.0f s of play, under %.0f: the Quality preset (Graphics tab) turned to Lowest "
+             "(integrated GPU): Render resolution %d%% now, Volumetric fog off and the handheld profile from the next start; saved to the options "
+             "file (the preset and the rows it sets only); another preset in the menu changes them", fps, lowend_probe.window_s,
+             lowend_probe.threshold, ur::percent(opts.resolution));
+    } else {
+        lowend_marked = true;
+        ini_put_only({{"lowend_rule", 1}});
+        if (lowend_rule::weak(fps, lowend_probe.threshold))
+            logf("vk: integrated GPU measured at %.1f fps, under %.0f, but the Quality preset or its rows were set by the player: left as they are", fps,
+                 lowend_probe.threshold);
+        else
+            logf("vk: this integrated GPU keeps its settings: %.1f fps over %.0f s of play (at least %.0f); asked once, never again (lowend_rule=1)",
+                 fps, lowend_probe.window_s, lowend_probe.threshold);
+    }
+}
+static bool options_file_found;   // (hookshot_options.ini existed when the menu started: menu_first_run_textures)
+void menu_first_run_textures() {
+    static const bool on = getenv("RX_VK_TEX_LOW_FIRST_RUN") && atoi(getenv("RX_VK_TEX_LOW_FIRST_RUN")) != 0;
+    if (!on || options_file_found || getenv("RX_VK_TEX_LOW")) return;
+    options_file_found = true;
+    const uint64_t vram = device_vram_bytes();
+    if (!vram || vram > (6ull << 30) + (512ull << 20)) return;
+    opts.tex_low = 1;
+    save();
+    logf("vk: Texture resolution: first run on a card of %llu MB, started at Low (saved to the options file; the player's choice from now on)",
+         (unsigned long long)(vram >> 20));
 }
 static bool dlss_model_saved;   // (hookshot_options.ini has a dlss_model line)
 void menu_first_run_model(uint32_t vendor_id, uint32_t device_id) {
@@ -2647,10 +2881,12 @@ void menu_init() {
         protect_hearts.store(hearts && !strcmp(hearts, "1"));
     }
     if (FILE* f = fopen(ini_path().c_str(), "r")) {
-        has_options = true;
+        has_options = options_file_found = true;
         char line[80];
         bool has_resolution = false;
         bool v2 = false;
+        int version = 0;   // (options_version: 4 has the Quality preset's Lowest at 1)
+        int saved_preset = 0;
         int old_dynres = -1;   // (the row before Resolution: 0, the full scale, is its 100%; 1 is Auto)
         int saved_vsync = -1;  // (the last vsync= line: 2 was the old Adaptive, now On with FIFO (triple buffering))
         bool has_vsync_mode = false;
@@ -2668,16 +2904,31 @@ void menu_init() {
             }
             has_resolution |= !strcmp(line, "resolution");
             v2 |= !strcmp(line, "options_version");
+            if (!strcmp(line, "options_version")) version = atoi(eq + 1);
+            if (!strcmp(line, "quality_preset")) saved_preset = atoi(eq + 1);
+            if (!strcmp(line, "lowend_settings") && atoi(eq + 1) == 1) lowend_old_row = true;
             if (!strcmp(line, "dynamic_resolution")) old_dynres = atoi(eq + 1);
             if (!strcmp(line, "lowend_rule")) lowend_marked = true;   // (menu_first_run_lowend: applied once, never again)
             if (!strcmp(line, "vsync")) saved_vsync = atoi(eq + 1);
             if (!strcmp(line, "vsync_mode")) has_vsync_mode = true;
+            if (!strcmp(line, "output_device_id") || !strcmp(line, "output_device_name")) {   // (heylisten: the output, by its id)
+                std::string& want = !strcmp(line, "output_device_id") ? out_want_id : out_want_name;
+                want = mic_key(eq + 1);
+                while (!want.empty() && (want.back() == '\n' || want.back() == '\r')) want.pop_back();
+            }
             if (!strcmp(line, "microphone_device")) {   // (hookshot: the microphone, by its name)
                 mic_want = mic_key(eq + 1);
                 while (!mic_want.empty() && (mic_want.back() == '\n' || mic_want.back() == '\r')) mic_want.pop_back();
             }
         }
         fclose(f);
+        // (an options file from before version 4: the Quality preset's Minimum to Ultra were 1 to 5, now 2 to 6. A file of a build of 25 Nov
+        // with the Low-end settings row On (lowend_settings=1; its rows kept as they are) reads as the Lowest preset: the old lines are
+        // dropped at the next save)
+        opts.preset = std::min(std::max(lowend_rule::migrate_preset(version, saved_preset, lowend_old_row), 0), 6);
+        if (lowend_old_row) {
+            logf("vk: options: the saved Low-end settings row (On) is the Quality preset Lowest (integrated GPU) now; its lines go at the next save");
+        }
         // (an options file from the branch that had Adaptive (vsync=2): V-Sync On with FIFO (triple buffering), today's On. The
         // V-Sync mode row is new, so nothing else can contradict it; a saved mode of its own wins)
         if (saved_vsync >= 2 && !has_vsync_mode) opts.vsync_mode = present_mode::kFifoTriple;
@@ -2688,6 +2939,8 @@ void menu_init() {
             if (opts.mic >= 2) opts.mic = 1;
             mic_tell_host();
         }
+        if (!out_want_id.empty()) refresh_outs();   // (heylisten: Default needs no list at the start)
+        else opts.out_dev = 0, out_tell_host();
         // (HDR saved as "Native + our tone mapper", the fourth value of the row in v0.4.3's work: that tone mapper is gone, the
         // PsychoV35 one is the HDR tone mapper row's now, and the nearest to it: Native with the tone mapper row on PsychoV35)
         if (saved_hdr_ours) {
@@ -2701,6 +2954,7 @@ void menu_init() {
             logf("vk: options: the saved Upscaler was DLAA or FSR 4's Native AA: now the Upscaler %s with Render resolution %s",
                  opts.dlss == ur::FSR4 ? "AMD FSR 4" : "NVIDIA DLSS", opts.dlss == ur::FSR4 ? "Native AA" : "DLAA (native)");
         opts.rumble = rumble_step(opts.rumble);   // (a hand-edited 60: 50, on the arrows' steps)
+        opts.volume = opts.volume / 5 * 5;   // (a hand-edited 63: 60; the row is clamped to 0..100 above; host/nn_audio.c)
         // (Game speed is Real time by default now: Per frame played at half speed at 30 fps, the "slow motion" players
         // reported. An options file from before kept the old default whether chosen or not: Real time for it too)
         if (!v2) opts.realtime = 1;
@@ -2708,7 +2962,7 @@ void menu_init() {
     // An opt-in profile for 4 GB cards: keep existing options authoritative, but make a first run usable on
     // low-VRAM hardware without requiring the menu to render first.
     if (!has_options && getenv("RX_VK_LOW_SPEC") && atoi(getenv("RX_VK_LOW_SPEC")) != 0) {
-        apply_preset(1);
+        apply_preset(2);
         opts.upscale = 0;
         opts.sharpness = 0;
     }
@@ -2720,6 +2974,9 @@ void menu_init() {
         if (opts.hdr == 3) opts.hdr = 2, opts.hdr_tonemap = 1;
     }
     if (const char* e = getenv("RX_VK_DLSS_PRE_BLOOM"); e && *e) opts.dlss_pre_bloom = atoi(e) != 0;   // (after Longshot 83b161e3)
+    if (const char* e = getenv("RX_VK_TEX_LOW"); e && *e) opts.tex_low = atoi(e) != 0;   // (HeyListen: for one run, tex_low.h)
+    if (const char* e = getenv("RX_VK_RENDER_RES"); e && *e)   // (HeyListen, a measurement: the Render resolution's value for one run, upscaler_rows.h kPercent)
+        opts.resolution = std::min(std::max(atoi(e), 0), ur::kValues - 1);
     if (const char* e = getenv("RX_VK_UPSCALE"))
         for (Row& r : rows)
             if (r.value == &opts.upscale) *r.value = std::min(std::max(atoi(e), r.lo), r.hi);
@@ -2727,6 +2984,7 @@ void menu_init() {
     if (const char* e = getenv("HOS_DYNRES")) opts.resolution = atoi(e) != 0 ? 0 : 1;
     if (const char* e = getenv("HOS_OUTPUT_RES")) opts.output_res = output_choice_text(e);
     restart_init();   // (what this run started with: the rows that take a restart differ from it once changed)
+    options_read.store(true, std::memory_order_release);
 }
 
 int menu_base_fps() {
@@ -2813,11 +3071,18 @@ void menu_note_present_sizes(uint32_t picture_w, uint32_t picture_h, uint32_t wi
     const auto c = [](uint32_t v) { return (uint64_t)std::min(v, 0xffffu); };
     present_sizes.store(c(picture_w) << 48 | c(picture_h) << 32 | c(window_w) << 16 | c(window_h), std::memory_order_relaxed);
 }
+std::atomic<bool> pacer_presents{false};   // (the present pacer's thread shows the frames: the overlay's times are its presents')
+void menu_pacer_presents(bool on) { pacer_presents.store(on, std::memory_order_relaxed); }
+void menu_note_paced_present() {
+    if (opts.show_fps) perf_note_frame();   // (the overlay's frame times: vk_perf.cpp)
+}
 void menu_note_frame(bool game_frame, int shown) {
     if (shown) {
         shown_frames.fetch_add(shown, std::memory_order_relaxed);
+        lowend_probe_frame();   // (the Lowest preset measure, while it runs)
         perf_frame_shown();   // (the performance summary's frame, when it is on: perf_report.cpp)
-        if (opts.show_fps) perf_note_frame();   // (the overlay's frame times: vk_perf.cpp)
+        // (the overlay's frame times, unless the present pacer's thread shows the frames: then at its presents, above)
+        if (!pacer_presents.load(std::memory_order_relaxed)) menu_note_paced_present();
     }
     if (game_frame) game_frames.fetch_add(1, std::memory_order_relaxed);
 }
@@ -2848,6 +3113,10 @@ void menu_option_set(int id, int value) {
     if (id >= OOT_CHEAT_ITEM_BASE && id < OOT_CHEAT_ITEM_BASE + kItems) {   // (the game side's inventory counts)
         if (item_counts[id - OOT_CHEAT_ITEM_BASE].exchange(value, std::memory_order_relaxed) != value && page == 4)
             menu_refresh = true;
+        return;
+    }
+    if (id == HL_OPT_PROMPTS_MISSING) {   // (host/prompts.c: no prompts/ folder in the game's)
+        prompts_missing.store(value, std::memory_order_relaxed);
         return;
     }
     if (id == perf_parts::kOptPace) {   // (the frame's pacing sleep, host/nvn_native.c's push: the summary's pace part)
@@ -2886,6 +3155,10 @@ void menu_option_set(int id, int value) {
         pipeline_cache_save(true);
         logf("menu: restart (asked by the host: a quick load)");
         if (const HWND window = app_window()) PostMessageA(window, WM_APP + 9, 0, 0);
+        return;
+    }
+    if (id == HL_OPT_PROMPTS_LIVE) {   // (host/prompts.c: the parts of the button prompts it can change while the game runs)
+        prompts_live.store(value, std::memory_order_relaxed);
         return;
     }
     if (id != 7) return;
@@ -2975,6 +3248,7 @@ void cheat_press(int i, const bool* press, bool& changed) {
     }
 }
 
+static std::string mods_script_word;   // (a test run's word for the Mods tab's search field: RX_VK_MENU_SCRIPT's T<letters>)
 void menu_tick() {
     fullscreen_tick();
     {   // (the lists keep the choice in view when the drawing fits another number of lines: a resize, Menu size)
@@ -2991,7 +3265,8 @@ void menu_tick() {
     HWND fg = GetForegroundWindow();
     DWORD pid = 0;
     if (fg) GetWindowThreadProcessId(fg, &pid);
-    const bool mine = pid == GetCurrentProcessId();
+    static const bool script_only = getenv("HOS_INPUT_SCRIPT_ONLY") != nullptr;   // (test runs: no key of the player's, host/nn_hid.c)
+    const bool mine = pid == GetCurrentProcessId() && !script_only;
     bool press[K_N] = {};
     for (int i = 0; i < K_N; i++) {
         const bool down = mine && (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
@@ -3053,19 +3328,59 @@ void menu_tick() {
         char key[8];
         int n = 0;
         if (next && sscanf(next, "%lf:%7[A-Z]%n", &at, key, &n) == 2 && (prof_now() - start) / 1e9 >= at) {
-            static const char* names[] = {"INS", "UP", "DOWN", "LEFT", "RIGHT", "ESC", "", "ENTER", "", "", "TABL", "TABR"};
-            for (int i = 0; i < 12; i++) press[i] |= *names[i] && !strcmp(key, names[i]);
+            static const char* names[] = {"INS", "UP", "DOWN", "LEFT", "RIGHT", "ESC", "", "ENTER", "DEL", "BACK", "TABL", "TABR", "", "PGUP", "PGDN"};
+            for (int i = 0; i < 15; i++) press[i] |= *names[i] && !strcmp(key, names[i]);
             static const char* pads[] = {"PADS", "PADE", "PADW", "PADN"};
             for (int p = 0; p < 4; p++)
                 if (!strcmp(key, pads[p]) && open_now.load() && listening != 1) {
                     press[5] |= p == pad_back, press[7] |= p == pad_confirm;
                     pad_last = auto_pad = true;
                 }
+            if (!strcmp(key, "SHOT")) {   // (a picture of the window as it is now: RX_VK_SHOT_FINAL's request file, labelled m01, m02, ...)
+                static int shots_asked = 0;
+                if (const char* dir = getenv("RX_VK_SHOT_FINAL"); dir && *dir) {
+                    const std::string path = std::string(dir) + "/go.txt";
+                    if (FILE* f = fopen(path.c_str(), "wb")) fprintf(f, "m%02d", ++shots_asked), fclose(f);
+                }
+            } else if (!strcmp(key, "NETD") || !strcmp(key, "NETU")) {   // (the test GameBanana's "down" file beside the pictures: the service down, up again)
+                if (const char* dir = getenv("RX_VK_SHOT_FINAL"); dir && *dir) {
+                    const std::string path = std::string(dir) + "/down";
+                    if (key[3] == 'D') { if (FILE* f = fopen(path.c_str(), "wb")) fclose(f); }
+                    else remove(path.c_str());
+                }
+            } else if (key[0] == 'T' && key[1] && strcmp(key, "TABL") && strcmp(key, "TABR")) {   // (T<letters>: that word, in lower case)
+                mods_script_word.clear();
+                for (const char* ch = key + 1; *ch; ch++) mods_script_word += (char)(*ch - 'A' + 'a');
+            }
             next = next[n] == ',' ? next + n + 1 : nullptr;
         }
     }
-    bool tab_left = press[10] || pad(HOS_PAD_LSHOULDER) || pad(HOS_PAD_LTRIGGER);
-    bool tab_right = press[11] || press[12] || pad(HOS_PAD_RSHOULDER) || pad(HOS_PAD_RTRIGGER);
+    // (the Mods tab's search field has the keyboard: Q and E are letters there, Tab and the pad's shoulders still change the tab)
+    const bool mods_typing = open_now.load() && cur_tab == TAB_MODS && modmenu::typing();
+    modmenu::Keys mods_keys;
+    if (mods_typing) {
+        if (press[10]) mods_keys.typed += 'q';
+        if (press[11]) mods_keys.typed += 'e';
+        press[10] = press[11] = false;
+        mods_keys.typed += mods_script_word, mods_script_word.clear();   // (RX_VK_MENU_SCRIPT's T<letters> token: a word typed into the field)
+        // (the real keyboard: letters, digits, the space, - and .; the host's queue as the other keys)
+        static bool text_held[40];
+        static const int text_keys[40] = {'A','B','C','D','F','G','H','I','J','K','L','M','N','O','P','R','S','T','U','V','W','X','Y','Z','0','1','2','3','4','5','6','7','8','9',
+                                         VK_SPACE, VK_OEM_MINUS, VK_OEM_PERIOD, 'E', 'Q', 0};
+        for (int i = 0; i < 38; i++) {
+            if (text_keys[i] == 'E' || text_keys[i] == 'Q') continue;   // (already the main loop's)
+            const bool down = mine && (GetAsyncKeyState(text_keys[i]) & 0x8000) != 0;
+            const bool queued = host && host->take_key_press && host->take_key_press(text_keys[i]);
+            const bool hit = host && host->take_key_press ? mine && queued : down && !text_held[i];
+            text_held[i] = down;
+            if (!hit) continue;
+            const int k = text_keys[i];
+            mods_keys.typed += k >= 'A' && k <= 'Z' ? (char)(k - 'A' + 'a') : k == VK_SPACE ? ' ' : k == VK_OEM_MINUS ? '-' : k == VK_OEM_PERIOD ? '.' : (char)k;
+        }
+        mods_keys.backspace = press[9] ? 1 : 0, mods_keys.clear = press[8];
+    }
+    bool tab_left = (!mods_typing && press[10]) || pad(HOS_PAD_LSHOULDER) || pad(HOS_PAD_LTRIGGER);
+    bool tab_right = (!mods_typing && press[11]) || press[12] || pad(HOS_PAD_RSHOULDER) || pad(HOS_PAD_RTRIGGER);
     if (press[12] && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) tab_left = true, tab_right = false;
     bool changed = menu_refresh;
     menu_refresh = false;
@@ -3111,6 +3426,7 @@ void menu_tick() {
         if (open_now.load()) opts.pad_layout = detect_pad_layout();
         if (open_now.load()) dlss_probe(), dlss_fg_probe(), fsr4_probe(), fsr4fg_probe();   // (whether the Upscaler row can offer DLSS and FSR here: asked once)
         if (open_now.load()) refresh_mics();   // (the microphones as they are now)
+        if (open_now.load()) refresh_outs();   // (heylisten: and the outputs)
     }
     if (open_now.load() && page == 5) {   // (hookshot) the restart question: Later (the default) or Restart now
         if (mouse) {   // (a button under the cursor chosen, a click on it pressed, a right click is Later; no list: the wheel does nothing)
@@ -3314,11 +3630,19 @@ void menu_tick() {
                 }
             } else if (on_row && (moved || ptr.pressed) && hit.index != sel) {
                 sel = hit.index, changed = true;
+            } else if (hit.part == menu_hit::kMods && cur_tab == TAB_MODS && moved && !(ptr.pressed & HOS_MOUSE_LEFT)) {
+                modmenu::point(hit.index, hit.side);
+                changed = true;
             }
             if ((ptr.pressed & HOS_MOUSE_LEFT) && drag_row < 0) {
                 if (hit.part == menu_hit::kTabPrev) tab_left = true;
                 else if (hit.part == menu_hit::kTabNext) tab_right = true;
                 else if (hit.part == menu_hit::kTab && hit.index != cur_tab) cur_tab = hit.index, changed = true;
+                else if (hit.part == menu_hit::kMods && cur_tab == TAB_MODS) {   // (a cell of the Mods page: chosen, then pressed)
+                    modmenu::point(hit.index, hit.side);
+                    mods_keys.confirm = true;
+                    changed = true;
+                }
                 else if (hit.part == menu_hit::kSlider) {
                     Row& d = rows[tab_row_to_global(cur_tab, hit.index)];
                     drag_row = hit.index;
@@ -3339,6 +3663,7 @@ void menu_tick() {
             // values change by a click on their arrows or halves, a slider's drag, Left and Right, A and Enter)
             if (ptr.wheel && drag_row < 0) wheel_rows[cur_tab] += ptr.wheel, changed = true;
         }
+        if (press[5] && cur_tab == TAB_MODS && modmenu::consumes_back()) mods_keys.back = true, press[5] = false, changed = true;   // (a question or a job of the Mods tab takes Esc)
         if (press[5] && cur_tab == TAB_MOTION) cur_tab = TAB_CONTROLS, press[5] = false, changed = true;   // (back)
         if (press[5] && pending) pending = nullptr, changed = true;   // (a Restart or Quit waiting for its second press: cancelled)
         else if (press[5] && cur_tab == TAB_MOTION) cur_tab = TAB_CONTROLS, press[5] = false, changed = true;   // (back)
@@ -3348,6 +3673,21 @@ void menu_tick() {
         if ((tab_left || tab_right) && cur_tab == TAB_MOTION) cur_tab = TAB_CONTROLS;
         if (tab_left) cur_tab = (cur_tab + TAB_COUNT - 1) % TAB_COUNT, changed = true;
         else if (tab_right) cur_tab = (cur_tab + 1) % TAB_COUNT, changed = true;
+        if (cur_tab == TAB_MODS) {   // (the Mods tab: its own keys; Esc closes the menu unless it stops a question or a job)
+            static bool mods_started = false;
+            if (!mods_started) {
+                mods_started = true;
+                std::string dir = ini_path();
+                dir.resize(dir.find_last_of("\\/"));
+                modmenu::shown(dir, [](const char* t) { logf("%s", t); });
+            }
+            mods_keys.up = press[1], mods_keys.down = press[2], mods_keys.left = press[3], mods_keys.right = press[4];
+            mods_keys.confirm |= press[7], mods_keys.page_prev = press[13], mods_keys.page_next = press[14];
+            const int got = modmenu::input(mods_keys);
+            if (modmenu::tick(prof_now()) || (got & modmenu::kChanged)) changed = true;
+            if (got & modmenu::kBackUsed) open_now = true;   // (the question or the job, not the menu, took the Esc)
+            else if (press[5]) open_now = false;
+        } else {
         const int tab_count = tab_row_count(cur_tab);
         int& selected = tab_selected[cur_tab];
         if (selected >= tab_count) selected = tab_count - 1;   // (a row gone since: the debug tools with them turned off)
@@ -3401,6 +3741,7 @@ void menu_tick() {
             else marquee_next = now + kMarqueeStep;
             changed = true;
         }
+        }   // (not the Mods tab)
     }
     {   // (hookshot) the window lets the mouse go while the menu is open, and takes it back after (host/display.c)
         static bool told = false;

@@ -48,8 +48,7 @@
 #define HL_OPT_SHADOW_RES 56
 /* (fork) Ids 120 to 124 are the fork's own (moved from 91 to 95 when upstream v0.4.3 took 91 to 93 for the frame
    generation, V-Sync and VRR cap rows; nothing in an options file is saved by id).
-   The Gameplay page's First person row (host/hos_main.c and host/nn_hid.c ask, gpu/vk/vk_replay.cpp answers 0 or 1) */
-#define HL_OPT_FIRST_PERSON 120
+   (First person's 120 is gone: upstream took first person, HL_OPT_FIRST_PERSON 102 below, 2026-11-30 sync) */
 /* The Gameplay page's Field of view row, in percent of the game's angle, 50 to 150 (host/oot_fov.c asks) */
 #define HL_OPT_FOV 121
 /* (fork) A screenshot asked for by the host (option_set: host/pad_sdl.c, the controller's Capture button pressed briefly);
@@ -64,6 +63,47 @@
 /* (fork, after Triforce ecb4d5cc9's HOS_OPT_EVIL_HD) The Graphics tab's Evil HD row, HOS_EVIL_HD over it (gpu/vk/vk_menu.cpp
    evil_hd_now): host/evil_hd.c asks it on each present for the foliage's distances */
 #define HL_OPT_EVIL_HD 125
+/* The Button prompts row (after Longshot #2366, Gabriel Moisan Matte; host/prompts.c asks, gpu/vk/vk_replay.cpp answers): 0 Auto,
+   else HOS_PROMPT_* + 1, the value the row saves as button_prompts=. 46, Longshot's id for it in its vk_api.h, so the two agree.
+   A new face shows while the game runs where the game has every part of the prompts from the files host/prompts.c serves. */
+#define HL_OPT_PROMPTS 46
+
+/* What a change of the Button prompts row reaches at once, which host/prompts.c pushes to the menu (option_set, whenever it
+   changes) as bits: the textures (the ocarina's notes, the Talk ring's letters, the System page's controller), the layouts (the
+   Talk ring's places, the ocarina hint's spacing), the icons in texts. The row asks for a restart unless all three are there
+   (a mod that replaces one of those files, a build without the prompts, a game not loaded far enough yet). Not Longshot's:
+   there the host gives it to the menu in its own call (MkwVkHost.prompts_live), which a change of vk_api.h would put in this
+   tree's shader stamp.
+   103, not 95: the host's per-frame pushes for the performance summary take 90, 91 and 94 to 99 (gpu/vk/perf_parts.h), and a
+   push at 95 was taken there as a wait and never reached the menu (tests/test_option_push_ids.py). */
+#define HL_OPT_PROMPTS_LIVE 103
+enum { HL_PROMPTS_LIVE_TEXTURES = 1, HL_PROMPTS_LIVE_LAYOUTS = 2, HL_PROMPTS_LIVE_TEXTS = 4, HL_PROMPTS_LIVE_ALL = 7 };
+
 /* The Controls tab's Sprint with L3 row (host/nn_hid.c asks at each read of the controllers, host/oot_sprint.c acts;
-   gpu/vk/vk_replay.cpp answers 0 or 1). 97 is Longshot's id for its Sprint row (HOS_OPT_SPRINT in its vk_api.h); free here. */
+   gpu/vk/vk_replay.cpp answers 0 off, 1 hold, 2 toggle). 97 is Longshot's id for its Sprint row (HOS_OPT_SPRINT in its vk_api.h); free here. */
 #define HL_OPT_SPRINT 97
+
+/* The Controls tab's Button prompts row (host/prompts.c tells at the start, gpu/vk/vk_menu.cpp shows): 1 when the game folder has no
+   prompts/ folder (the Builder did not make it: no fontTools or Pillow), so the row changes nothing and the game shows its own
+   icons. 104, not 96: 96 is one of the host's per-frame pushes (the presenting thread's wait for a virtual core, perf_parts.h),
+   which made the row's hint flip at every frame. */
+#define HL_OPT_PROMPTS_MISSING 104
+/* The Graphics tab's Handheld profile row (host/nn_applet.c asks at each poll for notifications, gpu/vk/vk_replay.cpp answers 0 docked
+   or 1 handheld, -1 while the options are not read yet): a change of the row is told to the game as an undock or a dock. */
+#define HL_OPT_HANDHELD 101
+/* The Gameplay page's First person row (host/hos_main.c and host/nn_hid.c ask, gpu/vk/vk_replay.cpp answers 0 or 1) */
+#define HL_OPT_FIRST_PERSON 102
+
+/* The Gameplay tab's Volume row (after Hookshot 2c87e357; host/nn_audio.c asks as each frame is mixed, gpu/vk/vk_replay.cpp
+   answers in percent, 0 to 100). Hookshot's id for it is 44, which is the Skip title screen's here; 94 is free (90 to 93 are the
+   rows above). The options file keys it by the row's name ("volume"), so the id is not stored. */
+#define HL_OPT_VOLUME 94
+
+/* The present pacer's slot line (HL_PRESENT_PACE=4, gpu/vk/present_pace_rule.h), asked by host/nn_vi.c and answered by
+   gpu/vk/vk_replay.cpp. HL_OPT_PACE_STEP_NS: the mean of the last intervals between the frames' show times, in ns, which the
+   game's time step follows (0: none, the host's own). HL_OPT_PACE_FREE_NS + (back - 1), back from 1 to 4: how long the game's
+   window acquire waits, in ns, for one period after the slot of the frame `back` hand-overs ago (-1: the slot line is not
+   pacing, the host's own wait holds). The host asks with back = its run-ahead + 1 (HL_PRESENT_PACE_AHEAD), the window's
+   textures at most. */
+#define HL_OPT_PACE_STEP_NS 105
+#define HL_OPT_PACE_FREE_NS 110

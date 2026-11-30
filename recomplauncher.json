@@ -3,14 +3,19 @@
   "format": 1,
   "name": "HeyListen",
   "repo": "Sacrappy/HeyListen",
-  "game": {
-    "kind": "iso_or_folder",
-    "label": "Your copy of The Legend of Zelda: Ocarina of Time for Nintendo Switch 2, version 131072 (build e0f3ccfa): the .nup file, or the folder that holds its romfs and exefs.",
-    "check": {
-      "nup_build_id": "e0f3ccfa"
-    }
-  },
   "inputs": [
+    {
+      "id": "game",
+      "label": "Your copy of The Legend of Zelda: Ocarina of Time for Nintendo Switch 2, version 131072 (build e0f3ccfa): the .nup file, or the folder that holds its romfs and exefs.",
+      "role": "game",
+      "formats": [
+        { "type": "file" },
+        { "type": "folder" }
+      ],
+      "check": {
+        "nup_build_id": "e0f3ccfa"
+      }
+    },
     {
       "id": "dlss",
       "label": "NVIDIA DLSS runtime",
@@ -39,13 +44,11 @@
       "--cli",
       "--prepare",
       "--game",
-      "{game}",
+      "{input:game}",
       "--out",
       "{install}/HeyListen"
     ],
     "label": "Building the game from your copy (30 to 60 minutes)",
-    "timeout": 14400,
-    "version": "1",
     "done": [
       "{install}/HeyListen/image.bin"
     ],
@@ -131,7 +134,7 @@
     {
       "id": "preset",
       "label": "Quality preset",
-      "help": "Sets the scaling rows and the video memory limits for a card with that much memory. Choose Custom to keep your own.",
+      "help": "Sets the scaling rows and the video memory limits for a card with that much memory (Lowest is for a weak integrated GPU). Choose Custom to keep your own.",
       "group": "Video",
       "choices": [
         {
@@ -141,33 +144,39 @@
           }
         },
         {
-          "label": "Minimum (4 GB)",
+          "label": "Lowest (integrated GPU)",
           "set": {
             "quality_preset": "1"
           }
         },
         {
-          "label": "Low (6 GB)",
+          "label": "Minimum (4 GB)",
           "set": {
             "quality_preset": "2"
           }
         },
         {
-          "label": "Balanced (8 GB)",
+          "label": "Low (6 GB)",
           "set": {
             "quality_preset": "3"
           }
         },
         {
-          "label": "High (12 GB)",
+          "label": "Balanced (8 GB)",
           "set": {
             "quality_preset": "4"
           }
         },
         {
-          "label": "Ultra (16 GB or more)",
+          "label": "High (12 GB)",
           "set": {
             "quality_preset": "5"
+          }
+        },
+        {
+          "label": "Ultra (16 GB or more)",
+          "set": {
+            "quality_preset": "6"
           }
         }
       ],

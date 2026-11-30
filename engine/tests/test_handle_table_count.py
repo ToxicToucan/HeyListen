@@ -1,7 +1,6 @@
+# Copyright (C) 2026 Sacrappy
 # SPDX-License-Identifier: GPL-3.0-or-later
-# (fork, 2026-11-23, from Longshot b9bd74a25, Veix, GPL-3.0; adapted: the switch is HL_LS_HANDLE_COUNT and defaults OFF
-# (unset and =0: every element, HeyListen's way; =1: the count cuts), the storage buffer's size word is read at the
-# descriptor's cbuf_offset + 8 (no SimTurfStorageOrig here), and stage_storage_word's RX_VK_HANDLES_LIVE path needs a host stub.)
+# Original test by Veix (Longshot b9bd74a25, #2258), adapted to this tree: no SimTurfStorageOrig, no switches.def.
 """A handle table's elements behind the game's own count of its records name no texture.
 
 A shader that reads a texture handle from a table at an index of its own gets a descriptor array of HANDLE_TABLE_SIZE (64)
@@ -17,7 +16,7 @@ stage_handles now gives 0 (no texture) for the elements at and behind the table'
 table says it is one: word 0 the number of records, word 2 the capacity, which must be the storage buffer's size in whole
 records past the header, rounded down, records of one size from byte 16 with element k's handle inside record k (elements 0,
 1, 2 and the last on one line, one storage read each). Any other table (a masked index, a nested read, a header that cannot
-be read): every element, as before. Only with HL_LS_HANDLE_COUNT=1; unset or =0: every element.
+be read): every element, as before. RX_VK_HANDLE_TABLE_COUNT=0: every element.
 
 Built from the sources' own text (vk_shader.cpp's stage_handles and what it calls, shader_info.h's HandleOp and
 EvaluateHandleProgram), with stubs for the banks and memory, and run both ways.
@@ -74,9 +73,8 @@ bool ub_read(uint64_t addr, void* out, size_t n) {
  return true;
 }
 void logf(const char*, ...) {}
-struct Host { int (*gpu_read)(uint64_t, void*, uint64_t); };
-static int no_gpu_read(uint64_t, void*, uint64_t) { return 0; }
-Host host_stub{no_gpu_read}; Host* host = &host_stub;
+struct Host { void gpu_read(uint64_t addr, void* out, size_t n) { ub_read(addr, out, n); } } host_object;   // (RX_VK_HANDLES_LIVE's reads)
+Host* host = &host_object;
 '''
 
 CHECKS = r'''
@@ -89,7 +87,7 @@ static void table(u32 records, u32 capacity, u32 size, u32 filled) {
  for (u32 k = 0; k < filled; k++) memory[(16 + 96 * k + 0x50) / 4] = 0x200 + k;   // (the frame's records and the leftovers behind them)
 }
 int main(int argc, char** argv) {
- const bool on = argc > 1 && std::string(argv[1]) == "on";   // (what HL_LS_HANDLE_COUNT this process was started with)
+ const bool on = argc > 1 && std::string(argv[1]) == "on";   // (what RX_VK_HANDLE_TABLE_COUNT this process was started with)
  int failures = 0;
  auto eq = [&](u64 actual, u64 expected, const std::string& label) {
   if (actual != expected) { std::cerr << label << ": " << actual << " != " << expected << '\n'; ++failures; }
@@ -191,22 +189,21 @@ def main():
           if 'uint64_t key)' in block(shader, 'void stage_handles(').split('{', 1)[0] else []),
         block(shader, 'void stage_handles('),
     ])
-    with tempfile.TemporaryDirectory(prefix='hl-handle-table-count-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='longshot-handle-table-count-') as tmp:
         src = Path(tmp) / 'check.cpp'
         exe = Path(tmp) / ('check.exe' if os.name == 'nt' else 'check')
         src.write_text(PRELUDE + extracted + CHECKS, encoding='utf-8')
         subprocess.run([a.cxx, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', str(src), '-o', str(exe)],
                        check=True, timeout=180)
-        for value, expect in ((None, 'on'), ('1', 'on'), ('0', 'off')):   # (fork, 2026-11-23: unset is on; =0: every element)
+        for value, expect in ((None, 'on'), ('1', 'on'), ('0', 'off')):   # (unset is on; =0 is main's way)
             env = dict(os.environ)
-            env.pop('HL_LS_HANDLE_COUNT', None)
-            env.pop('RX_VK_HANDLES_LIVE', None)
+            env.pop('RX_VK_HANDLE_TABLE_COUNT', None)
             if value is not None:
-                env['HL_LS_HANDLE_COUNT'] = value
+                env['RX_VK_HANDLE_TABLE_COUNT'] = value
             r = subprocess.run([str(exe), expect], capture_output=True, text=True, timeout=20, env=env)
             if r.returncode != 0 or r.stdout.strip() != 'handle table count checks passed':
-                raise SystemExit('FAIL (HL_LS_HANDLE_COUNT %s):\n%s%s' % ('unset' if value is None else '=' + value, r.stdout, r.stderr))
-    print('handle table count checks passed (the switch unset (on), =1 and =0)')
+                raise SystemExit('FAIL (RX_VK_HANDLE_TABLE_COUNT %s):\n%s%s' % ('unset' if value is None else '=' + value, r.stdout, r.stderr))
+    print('handle table count checks passed (the switch unset, =1 and =0)')
 
 
 if __name__ == '__main__':

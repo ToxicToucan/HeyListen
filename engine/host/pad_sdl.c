@@ -48,7 +48,7 @@ static struct {
     uint8_t hd_sent[HD_RUMBLE_PACKET_SIZE];
     int64_t hd_ns;
     int motion, motion_on;
-    int64_t motion_retry_ns, used_ns;
+    int64_t motion_retry_ns, used_ns, real_ns;   /* (real_ns: the last button down or stick past halfway: host/prompts.c Auto) */
     uint64_t input_sig;
     unsigned rested;   /* (hookshot) the sticks' axes seen at rest since it was opened, a bit each: only those steer */
     signed char held[4];   /* (the way each axis was last held, -1, 0 or 1: one held the other way has passed its rest) */
@@ -62,6 +62,7 @@ static uint64_t state_buttons;
 static int32_t state_stick[4];
 static int state_count;
 static char state_name[128];   /* the first controller's name (host/prompts.c: the button prompts' Auto) */
+static char state_last_name[128];   /* the name of the controller that had real input last (a button down, a stick past halfway) */
 static volatile LONG rumble_low, rumble_high;   /* 0..65535, set by the vibration HLE */
 /* the game's own vibration values per side (0 left, 1 right: {amp_low, freq_low, amp_high, freq_high}), for the pads
    that play HD rumble; silence until the game sends one */
@@ -212,6 +213,27 @@ static void motion_poll(int64_t now, int count) {
     float a[3], g[3];
     const int read = pick >= 0 && hos_sdl_pad_sensor(pads[pick].gc, HOS_SDL_SENSOR_ACCEL, a, 3) &&
                      hos_sdl_pad_sensor(pads[pick].gc, HOS_SDL_SENSOR_GYRO, g, 3);
+    /* (a gyroscope reading the very same values for over a second has stopped: a real one always moves a little. Seen with a
+       Steam Controller under Steam after Alt+Tab, when Steam's layout switch left its sensors off while SDL still had them on.
+       Off and on again, as the menu's Motion controls row does, brings it back) */
+    {
+        static float last_g[3];
+        static int64_t same_since, rearm_ns;
+        if (read && !memcmp(g, last_g, sizeof g)) {
+            if (!same_since) same_since = now;
+            else if (now - same_since > 1200000000LL && now >= rearm_ns) {
+                hos_sdl_pad_sensor_enable(pads[pick].gc, HOS_SDL_SENSOR_ACCEL, 0);
+                hos_sdl_pad_sensor_enable(pads[pick].gc, HOS_SDL_SENSOR_GYRO, 0);
+                pads[pick].motion_on = 0;   /* (turned on again by the loop above on the next poll) */
+                hos_log("hid: \"%s\": its gyroscope stopped changing: motion sensors turned off and on again",
+                        hos_sdl_pad_name(pads[pick].gc));
+                same_since = 0, rearm_ns = now + 3000000000LL;
+            }
+        } else {
+            if (read) memcpy(last_g, g, sizeof g);
+            same_since = 0;
+        }
+    }
     /* (the pad that had motion keeps what its filter learned of its gyroscope's bias, for when it has motion again) */
     if (motion_pad >= 0 && (!read || pick != motion_pad) && pads[motion_pad].gc && pads[motion_pad].serial == motion_serial &&
         motion.learned_t > 0) {
@@ -366,7 +388,7 @@ static void pads_poll(void) {
                 pads[slot].motion = hos_sdl_pad_has_sensor(gc, HOS_SDL_SENSOR_GYRO) && hos_sdl_pad_has_sensor(gc, HOS_SDL_SENSOR_ACCEL);
                 pads[slot].motion_on = 0;
                 pads[slot].motion_retry_ns = 0;
-                pads[slot].used_ns = now, pads[slot].input_sig = 0;   /* (just connected: the one about to be used) */
+                pads[slot].used_ns = now, pads[slot].input_sig = 0, pads[slot].real_ns = 0;   /* (just connected: the one about to be used) */
                 pads[slot].rested = 0;
                 memset(pads[slot].held, 0, sizeof pads[slot].held);
                 pads[slot].serial = ++pads_opened;
@@ -435,6 +457,9 @@ static void pads_poll(void) {
                     if (hos_sdl_pad_button(gc, k)) sig |= 1ULL << k;
                 for (int k = 0; k < 4; k++) sig |= (uint64_t)(v[k] > 0 ? 1 : v[k] < 0 ? 2 : 0) << (32 + 2 * k);
                 if (sig != pads[i].input_sig) pads[i].input_sig = sig, pads[i].used_ns = now;
+                int real = (int)(sig & 0xFFFFFFFFull) != 0 || hos_sdl_pad_axis(gc, AX_LT) > 8000 || hos_sdl_pad_axis(gc, AX_RT) > 8000;
+                for (int k = 0; k < 4; k++) real |= v[k] > 16384 || v[k] < -16384;
+                if (real) pads[i].real_ns = now;
             }
             if (hd_poll(i, side, now)) continue;
             if (rumble_due(lo, hi, pads[i].rumble_lo, pads[i].rumble_hi, now, pads[i].rumble_ns)) {
@@ -450,6 +475,16 @@ static void pads_poll(void) {
         state_buttons = b;
         memcpy(state_stick, s, sizeof s);
         state_count = count;
+        state_last_name[0] = 0;
+        {
+            int last = -1;
+            for (int i = 0; i < MAX_PADS; i++)
+                if (pads[i].gc && pads[i].real_ns && (last < 0 || pads[i].real_ns > pads[last].real_ns)) last = i;
+            if (last >= 0) {
+                const char *name = hos_sdl_pad_name(pads[last].gc);
+                snprintf(state_last_name, sizeof state_last_name, "%s", name ? name : "");
+            }
+        }
         state_name[0] = 0;
         for (int i = 0; i < MAX_PADS; i++)
             if (pads[i].gc) {
@@ -526,6 +561,14 @@ int hos_sdl_gyro_status(void) { return (int)gyro_status; }
 void hos_sdl_pad_first_name(char *out, size_t cap) {
     AcquireSRWLockShared(&state_lock);
     snprintf(out, cap, "%s", state_name);
+    ReleaseSRWLockShared(&state_lock);
+}
+
+/* The name of the controller that had real input last ("" none yet): a button down or a stick past halfway, not the noise of a
+   resting pad (host/prompts.c: Auto's face follows the controller in use) */
+void hos_sdl_pad_last_name(char *out, size_t cap) {
+    AcquireSRWLockShared(&state_lock);
+    snprintf(out, cap, "%s", state_last_name);
     ReleaseSRWLockShared(&state_lock);
 }
 

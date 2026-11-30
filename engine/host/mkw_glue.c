@@ -14,6 +14,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #ifdef _WIN32
+#include <psapi.h>   /* (the crash report: PROCESS_MEMORY_COUNTERS_EX) */
+#endif
+#ifdef _WIN32
 #include "ws_floor.h"   /* (HL_PREFAULT asks for the soft working-set minimum VirtualLock needs) */
 #endif
 #ifndef _WIN32
@@ -603,6 +606,120 @@ static void crash_stack(const CONTEXT *ctx, char *out, size_t cap) {
 }
 #endif
 
+/* (CRASH3) the last GPU write-back by guest page (host/hos_wb_stamp.h), told by the back end (vk_api.h gpu_wrote), always on */
+#include "hos_wb_stamp.h"
+static HosWbStamps wb_stamps;
+static uint64_t wb_ms(void) { return (uint64_t)hos_now_ns() / 1000000u; }
+void hos_gpu_wrote(uint64_t guest, uint64_t size, uint64_t value) { hos_wbs_note(&wb_stamps, guest, size, value, wb_ms()); }
+
+/* (CRASH3) the crash record's registers, as values (the rows of memory stay out of the report: hos_crash_memory_row): the
+   guest's x0-x30 and sp, the host's general registers; then, for the faulting guest address and each guest register that
+   points into the guest window, the GPU's last write-back over its page (hos_wb_stamp.h): the culprit of a crash on an
+   object a stale write-back overwrote */
+static void crash_regs(const CONTEXT *h, const Ctx *c, uint64_t fault_guest) {
+    char line[300];
+    if (c)
+        for (int i = 0; i < 32; i += 8) {
+            int n = snprintf(line, sizeof line, "CRASH: guest regs:");
+            for (int r = i; r < i + 8; r++)
+                n += snprintf(line + n, sizeof line - n, " %s%d=%llx", r == 31 ? "sp" : "x", r == 31 ? 0 : r,
+                              (unsigned long long)c->x[r]);
+            hos_log("%s", line);
+        }
+    hos_log("CRASH: host regs: rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx rsp=%llx",
+            (unsigned long long)h->Rax, (unsigned long long)h->Rbx, (unsigned long long)h->Rcx, (unsigned long long)h->Rdx,
+            (unsigned long long)h->Rsi, (unsigned long long)h->Rdi, (unsigned long long)h->Rbp, (unsigned long long)h->Rsp);
+    hos_log("CRASH: host regs: r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx rip=%llx",
+            (unsigned long long)h->R8, (unsigned long long)h->R9, (unsigned long long)h->R10, (unsigned long long)h->R11,
+            (unsigned long long)h->R12, (unsigned long long)h->R13, (unsigned long long)h->R14, (unsigned long long)h->R15,
+            (unsigned long long)h->Rip);
+    const uint64_t now = wb_ms();
+    int n = snprintf(line, sizeof line, "CRASH: GPU write-back:"), told = 0, lines = 0;
+    for (int r = -1; r < (c ? 31 : 0) && lines < 3; r++) {
+        const uint64_t a = r < 0 ? fault_guest : c->x[r];
+        uint64_t age;
+        uint32_t value;
+        if (a < 0x10000 || a >= (uint64_t)HOS_SPACE_END || !hos_wbs_find(&wb_stamps, a, now, &age, &value)) continue;
+        char who[8], one[96];
+        if (r < 0) snprintf(who, sizeof who, "fault");
+        else snprintf(who, sizeof who, "x%d", r);
+        snprintf(one, sizeof one, " %s %llx page %llu ms ago (submission %u);", who, (unsigned long long)a,
+                 (unsigned long long)age, value);
+        if (n + (int)strlen(one) >= (int)sizeof line) {
+            hos_log("%s", line);
+            lines++;
+            n = snprintf(line, sizeof line, "CRASH: GPU write-back:");
+        }
+        n += snprintf(line + n, sizeof line - n, "%s", one);
+        told++;
+    }
+    if (!told) hos_log("CRASH: GPU write-back: none known on the fault's page or the registers' pages");
+    else if (lines < 3) hos_log("%s", line);
+}
+
+/* (OLD1, the crash report: what a report needs to place a crash without reproducing it) one line each, all numbers or the
+   game's own names, nothing of the player's (the report's cleaning still runs over them, host/hos_crash_dialog.c):
+   - diagnosis: the kind of fault in words (a guest access to a null pointer, a fault in the renderer or the graphics driver);
+   - play: seconds since play began and since the map last changed, and the map;
+   - memory: RAM and the commit charge at the crash, and this process's private bytes and working set (a crash at the commit
+     limit reads differently from one with room);
+   - last failed allocation: the game's allocator's last null (host/hl_alloc_null.c), when it had one */
+void hos_crash_times(double *since_play, double *since_map, char *map, size_t cap);
+const char *hl_alloc_null_last(void);
+static int crash_driver_module(const char *m) {   /* (the graphics drivers' own libraries, by their names' start, any case) */
+    static const char *const starts[] = {"nv", "amd", "atiu", "ig", "libnvidia", "libvulkan_radeon", "libvulkan_intel"};
+    for (size_t i = 0; i < sizeof starts / sizeof starts[0]; i++) {
+        size_t k = 0;
+        while (starts[i][k] && m[k] && (m[k] | 0x20) == starts[i][k]) k++;
+        if (!starts[i][k]) return 1;
+    }
+    return 0;
+}
+static void crash_context_lines(DWORD code, int write, uint64_t address, uint64_t guest, const char *module) {
+    const char *how = write ? "write" : "read";
+    if (code == 0xc0000005u && address < 0x10000)
+        hos_log("CRASH: diagnosis: a host %s through a null pointer (+%#llx) in %s: our own code used an object it did not get", how,
+                (unsigned long long)address, module);
+    else if (code == 0xc0000005u && guest < 0x10000)
+        hos_log("CRASH: diagnosis: a guest %s through a null pointer (+%#llx): the game used an object it did not get", how,
+                (unsigned long long)guest);
+    else if (code == 0xc0000005u && guest < (uint64_t)HOS_SPACE_END)
+        hos_log("CRASH: diagnosis: a guest %s of an address the game does not hold (guest %#llx)", how, (unsigned long long)guest);
+    else if (strstr(module, "hookshot_vk"))
+        hos_log("CRASH: diagnosis: a fault in the renderer (%s), exception %#lx", module, (unsigned long)code);
+    else if (crash_driver_module(module))
+        hos_log("CRASH: diagnosis: a fault in the graphics driver (%s), exception %#lx", module, (unsigned long)code);
+    else
+        hos_log("CRASH: diagnosis: exception %#lx in %s", (unsigned long)code, module);
+    double play = -1, since_map = -1;
+    char map[100] = "";
+    hos_crash_times(&play, &since_map, map, sizeof map);
+    if (play < 0) hos_log("CRASH: play: not begun (the title, a load or the start)");
+    else hos_log("CRASH: play: %.1f s since play began, %.1f s since the map changed (%s)", play, since_map, map[0] ? map : "no map yet");
+#ifdef _WIN32
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof m;
+    PROCESS_MEMORY_COUNTERS_EX pm;
+    memset(&pm, 0, sizeof pm);
+    typedef BOOL(WINAPI * MemInfo)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    MemInfo info = (MemInfo)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo");
+    const int got = info && info(GetCurrentProcess(), (PPROCESS_MEMORY_COUNTERS)&pm, sizeof pm);
+    if (GlobalMemoryStatusEx(&m))
+        hos_log("CRASH: memory: RAM %llu MB, %llu MB free; commit %llu of %llu MB; process private %llu MB, working set %llu MB",
+                (unsigned long long)(m.ullTotalPhys >> 20), (unsigned long long)(m.ullAvailPhys >> 20),
+                (unsigned long long)((m.ullTotalPageFile - m.ullAvailPageFile) >> 20), (unsigned long long)(m.ullTotalPageFile >> 20),
+                got ? (unsigned long long)(pm.PrivateUsage >> 20) : 0ull, got ? (unsigned long long)(pm.WorkingSetSize >> 20) : 0ull);
+#else
+    struct sysinfo si;
+    if (sysinfo(&si) == 0)
+        hos_log("CRASH: memory: RAM %llu MB, %llu MB free; swap %llu of %llu MB used", (unsigned long long)si.totalram * si.mem_unit >> 20,
+                (unsigned long long)si.freeram * si.mem_unit >> 20, (unsigned long long)(si.totalswap - si.freeswap) * si.mem_unit >> 20,
+                (unsigned long long)si.totalswap * si.mem_unit >> 20);
+#endif
+    const char *alloc = hl_alloc_null_last();
+    if (alloc && alloc[0]) hos_log("CRASH: last failed allocation: %s", alloc);
+}
+
 static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
     record_exception(info);
     EXCEPTION_RECORD *rec = info->ExceptionRecord;
@@ -630,6 +747,8 @@ static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
         const char *hos_lift_key(void);
         hos_log("CRASH: build %s, lifted code %s", hos_version(), hos_lift_key());
     }
+    crash_context_lines(rec->ExceptionCode, rec->NumberParameters > 1 && rec->ExceptionInformation[0] == 1, addr,
+                        addr - (uint64_t)A64_MEM, base ? base + 1 : name);
 #ifdef _WIN32
     {
         char hb[1024], sk[320];
@@ -689,6 +808,7 @@ static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
                 fp = next;
             }
         }
+        crash_regs(info->ContextRecord, c, addr - (uint64_t)A64_MEM);
         /* the memory x0, x1, x19, x20, x21, x22 and x24 point to (the object a crash is usually about, its
            manager and the next array entry: the review of #67's report) */
         static const int dumped[] = {0, 1, 19, 20, 21, 22, 24};
@@ -701,7 +821,8 @@ static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
                         (unsigned long long)peek_guest(base + row), (unsigned long long)peek_guest(base + row + 8),
                         (unsigned long long)peek_guest(base + row + 16), (unsigned long long)peek_guest(base + row + 24));
         }
-    }
+    } else
+        crash_regs(info->ContextRecord, NULL, addr - (uint64_t)A64_MEM);   /* (a host thread: its registers) */
     {   /* (HL_TRACE: the blocks the fault and the registers are in, the last events; hl_trace.c) */
         void hl_trace_on_crash(Ctx *, uint64_t);
         hl_trace_on_crash(c, addr - (uint64_t)A64_MEM);
@@ -1005,25 +1126,54 @@ static DWORD WINAPI thread_times_thread(void *p) {
    the frame's critical path (scripts/crit.py) */
 /* HOS_WATCH=<file> (diagnostic): when <file> exists (up to 4 guest addresses in hex), CPU data breakpoints on them on
    every guest thread: 4 s on reads and writes, then 4 s on writes; <file>.out gets, by address and the host place of
-   the access, how many; then <file> is renamed <file>.done and the next one may come. */
+   the access, how many; then <file> is renamed <file>.done and the next one may come.
+   HOS_WATCH_STACK=1: an access is told apart by its host place and its first three callers too, which the line then
+   lists after the place (";module+offset" each): who called the store, when the store is in a shared helper.
+   HOS_WATCH_SECONDS=<n>: each phase n seconds (4); HOS_WATCH_PHASES=w: the write phase only; HOS_WATCH_ALL_THREADS=1: the
+   breakpoints on every thread of the process (the renderer's write-backs, the host's threads), not only the guest's. */
 static uint64_t watch_keys[8192];
+static uint64_t watch_callers[8192][3];
 static volatile LONG watch_counts[8192];
 static volatile LONG watch_phase;
+static int watch_stack;
 static LONG CALLBACK watch_handler(EXCEPTION_POINTERS *e) {
     if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
     const DWORD64 hit = e->ContextRecord->Dr6 & 15;
     if (!hit) return EXCEPTION_CONTINUE_SEARCH;
     int idx = 0;
     while (!(hit >> idx & 1)) idx++;
+    uint64_t callers[3] = {0, 0, 0};
+    if (watch_stack) {   /* (the trap is reported after the store: the context is the place just past it) */
+        CONTEXT ctx = *e->ContextRecord;
+        for (int d = 0; d < 3; d++) {
+            DWORD64 image = 0;
+            PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &image, NULL);
+            if (!f) break;
+            void *hd;
+            DWORD64 frame;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, f, &ctx, &hd, &frame, NULL);
+            if (!ctx.Rip) break;
+            callers[d] = ctx.Rip;
+        }
+    }
     const uint64_t key = ((uint64_t)(watch_phase & 1) << 62) | ((uint64_t)idx << 58) | (uint64_t)e->ExceptionRecord->ExceptionAddress;
-    for (uint32_t i = (uint32_t)((key >> 2) * 2654435761u) & 8191, n = 0; n < 8192; n++, i = (i + 1) & 8191) {
+    const uint64_t mix = key ^ callers[0] * 31 ^ callers[1] * 961 ^ callers[2] * 29791;
+    for (uint32_t i = (uint32_t)((mix >> 2) * 2654435761u) & 8191, n = 0; n < 8192; n++, i = (i + 1) & 8191) {
         uint64_t k = __atomic_load_n(&watch_keys[i], __ATOMIC_RELAXED);
         if (!k) {
             uint64_t expect = 0;
-            if (__atomic_compare_exchange_n(&watch_keys[i], &expect, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) k = key;
-            else k = expect;
+            if (__atomic_compare_exchange_n(&watch_keys[i], &expect, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                k = key;
+                for (int d = 0; d < 3; d++) __atomic_store_n(&watch_callers[i][d], callers[d], __ATOMIC_RELAXED);
+            } else
+                k = expect;
         }
-        if (k == key) { InterlockedIncrement(&watch_counts[i]); break; }
+        if (k == key && (!watch_stack || (__atomic_load_n(&watch_callers[i][0], __ATOMIC_RELAXED) == callers[0] &&
+                                          __atomic_load_n(&watch_callers[i][1], __ATOMIC_RELAXED) == callers[1] &&
+                                          __atomic_load_n(&watch_callers[i][2], __ATOMIC_RELAXED) == callers[2]))) {
+            InterlockedIncrement(&watch_counts[i]);
+            break;
+        }
     }
     e->ContextRecord->Dr6 = 0;
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -1031,7 +1181,24 @@ static LONG CALLBACK watch_handler(EXCEPTION_POINTERS *e) {
 static void watch_arm(const uint64_t *addr, int n, int rw) {
     static HANDLE gh[1024];
     static const char *gn[1024];
-    const int ng = hos_thread_handles(gh, gn, 1024);
+    /* (HOS_WATCH_ALL_THREADS=1: every thread of the process, the renderer's and the host's too, not only the guest's) */
+    static int all = -1;
+    if (all < 0) all = getenv("HOS_WATCH_ALL_THREADS") && atoi(getenv("HOS_WATCH_ALL_THREADS")) > 0;
+    int ng = 0;
+    if (all) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 te;
+        te.dwSize = sizeof te;
+        if (snap != INVALID_HANDLE_VALUE && Thread32First(snap, &te))
+            do {
+                if (te.th32OwnerProcessID != GetCurrentProcessId() || ng >= 1024) continue;
+                HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                                      te.th32ThreadID);
+                if (h) gh[ng++] = h;
+            } while (Thread32Next(snap, &te));
+        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+    } else
+        ng = hos_thread_handles(gh, gn, 1024);
     for (int i = 0; i < ng; i++) {
         if (GetThreadId(gh[i]) == GetCurrentThreadId()) continue;
         if (SuspendThread(gh[i]) == (DWORD)-1) continue;
@@ -1051,6 +1218,8 @@ static void watch_arm(const uint64_t *addr, int n, int rw) {
         }
         ResumeThread(gh[i]);
     }
+    if (all)
+        for (int i = 0; i < ng; i++) CloseHandle(gh[i]);
 }
 static DWORD WINAPI watch_thread(void *p) {
     const char *path = (const char *)p;
@@ -1067,14 +1236,21 @@ static DWORD WINAPI watch_thread(void *p) {
         memset(watch_keys, 0, sizeof watch_keys);
         memset((void *)watch_counts, 0, sizeof watch_counts);
         for (int k = 0; k < n; k++) hos_log("watch: %llx holds %08x", (unsigned long long)addr[k], *(uint32_t *)GP(addr[k]));
-        for (int ph = 0; ph < 2; ph++) {
+        memset(watch_callers, 0, sizeof watch_callers);
+        /* (HOS_WATCH_SECONDS=<n>: each phase n seconds instead of 4) */
+        const char *ws = getenv("HOS_WATCH_SECONDS");
+        const int secs = ws && atoi(ws) > 0 ? atoi(ws) : 4;
+        /* (HOS_WATCH_PHASES=w, or any value starting with w: the write phase only, from the start) */
+        const char *wp = getenv("HOS_WATCH_PHASES");
+        for (int ph = wp && wp[0] == 'w' ? 1 : 0; ph < 2; ph++) {
             watch_phase = ph;
-            for (int t = 0; t < 4; t++) {   /* (threads that started since) */
+            for (int t = 0; t < secs; t++) {   /* (threads that started since) */
                 watch_arm(addr, n, ph ? 1 : 3);
                 Sleep(1000);
             }
         }
         watch_arm(addr, 0, 0);
+        for (int k = 0; k < n; k++) hos_log("watch: %llx holds %08x at the end", (unsigned long long)addr[k], *(uint32_t *)GP(addr[k]));
         char out[MAX_PATH], done[MAX_PATH];
         snprintf(out, sizeof out, "%s.out", path);
         snprintf(done, sizeof done, "%s.done", path);
@@ -1088,8 +1264,18 @@ static DWORD WINAPI watch_thread(void *p) {
                     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)rip, &m);
                     if (m) GetModuleFileNameA(m, full, sizeof full);
                     const char *name = strrchr(full, 92) ? strrchr(full, 92) + 1 : full;
-                    fprintf(f, "%llx %s %s+%llx %ld\n", (unsigned long long)addr[(k >> 58) & 3], k >> 62 & 1 ? "w" : "rw", name,
+                    fprintf(f, "%llx %s %s+%llx %ld", (unsigned long long)addr[(k >> 58) & 3], k >> 62 & 1 ? "w" : "rw", name,
                             (unsigned long long)(rip - (uint64_t)m), watch_counts[i]);
+                    for (int d = 0; d < 3 && watch_callers[i][d]; d++) {   /* (HOS_WATCH_STACK) */
+                        HMODULE cm = NULL;
+                        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                           (LPCSTR)watch_callers[i][d], &cm);
+                        char cfull[MAX_PATH] = "?";
+                        if (cm) GetModuleFileNameA(cm, cfull, sizeof cfull);
+                        const char *cname = strrchr(cfull, 92) ? strrchr(cfull, 92) + 1 : cfull;
+                        fprintf(f, "%s;%s+%llx", d ? "" : " callers", cname, (unsigned long long)(watch_callers[i][d] - (uint64_t)cm));
+                    }
+                    fputc('\n', f);
                 }
             fclose(f);
         }
@@ -1206,6 +1392,8 @@ void hos_prof_start(void) {
     const char *all = getenv("HOS_SAMPLE_ALL");
     if (all && *all) CreateThread(NULL, 0, sample_all_thread, (void *)all, 0, NULL);
     const char *watch = getenv("HOS_WATCH");
+    /* (HOS_WATCH_STACK=1: each access told apart by its first three callers too, listed after its place) */
+    watch_stack = getenv("HOS_WATCH_STACK") && atoi(getenv("HOS_WATCH_STACK")) > 0;
     if (watch && *watch) CreateThread(NULL, 0, watch_thread, (void *)watch, 0, NULL);
 }
 #endif   /* (linux) host/posix/prof.c */

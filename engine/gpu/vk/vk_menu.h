@@ -66,7 +66,7 @@ struct Options {
     int vsync_mode = 1;   // V-Sync mode (present_mode.h), with V-Sync On: 0 FIFO (double buffering) (2 images: less delay, a missed refresh waits a whole one), 1 FIFO (triple buffering) (3: the default, today's On), 2 Mailbox (triple buffering) (MAILBOX, 3 or 4 with frame generation, where the surface lists it); saved as vsync_mode
     int vrr = 0;   // VRR (G-Sync / FreeSync): 0 Off (the default: nothing changes), 1 On, 2 Auto (On in fullscreen when the display lists a variable refresh range): FIFO, a borderless popup window that can flip, the frame rate limit at the refresh - 3 (present_mode.h vrr_resolve)
     int pad_background = 0;   // the controllers count while another window has the focus (host/nn_hid.c; HOS_INPUT_BACKGROUND)
-    int sprint = 0;   // (longshot #1929, #2038) "Sprint with L3": the left stick's press runs Link with the game's own dash input (host/oot_sprint.c); 0 off (the default)
+    int sprint = 0;   // (longshot #1929, #2038) "Sprint with L3": the left stick's press runs Link with the game's own dash input (host/oot_sprint.c); 0 off (the default), 1 hold, 2 toggle
     int touchpad_menu = 1;   // (heylisten, issue 120) "Touchpad opens menu": 1 the DualSense / DualShock 4 touchpad click opens and closes this menu (the default), 0 it does not
     int mouse_native = 0; // the mouse turns the camera's own angles (host/mouse_native.c); 0: as the right stick
     int mouse_sens = 100; // the mouse's sensitivity in percent: 0.1 degrees a count at 100 with native look (host/nn_hid.c)
@@ -84,23 +84,28 @@ struct Options {
     int gyro_inv_y = 0;   // the motion aim's vertical turned around
     int gyro_deadzone = 1;   // the motion's deadzone: 0 tight, 1 standard (the console's default), 2 loose
     int prompts = 0;      // the button icons: 0 Auto (the controller), 1 Switch, 2 Xbox, 3 PS4, 4 PS5, 5 Steam Deck, 6 Keyboard (host/prompts.c)
+    int tex_low = 0;      // (HeyListen) Texture resolution: 0 High (every level of the game's textures), 1 Low (large ones lose their top level, 4x smaller; vk_texture.cpp, tex_low.h). Read once, at the start; saved as texture_resolution; RX_VK_TEX_LOW over it
     int robust = 0;       // bounds-checked buffer access: 0 Auto (on), 1 Off, 2 On (gpu/vk/vk_main.cpp; RX_VK_ROBUST)
     int descriptor_reuse = 0;  // a draw keeps its descriptors through other slots' registrations (gpu/vk/vk_draw.cpp; RX_VK_DESC_SLOTGEN)
     int sampler_cache = 0;     // sampler ids answer their parameters without the registrations' lock (gpu/vk/vk_draw.cpp; RX_VK_SAMPLER_CACHE)
     int intel_compiles = 0;    // (longshot #252) Intel's shader compiler on Windows: 0 one thread at a time, 1 side by side (gpu/vk/vk_internal.h
                                // IntelDriverGate, vk_draw.cpp intel_compiles_side_by_side; RX_VK_NO_INTEL_SERIAL=1 over it). Read once, at the start
-    int preset = 0;       // quality preset: 0 Custom, 1 Minimum (4GB), 2 Low (6GB), 3 Balanced (8GB), 4 High (12GB), 5 Ultra (16GB+)
+    int preset = 0;       // quality preset: 0 Custom, 1 Lowest (integrated GPU), 2 Minimum (4GB), 3 Low (6GB), 4 Balanced (8GB), 5 High (12GB), 6 Ultra (16GB+)
     int vram_mb = 0;      // dynamic texture cache budget limit in MB
     int mirror_mb = 0;    // staging mirror limit in MB
+    int volume = 100;     // (hookshot, 2c87e357) the game's whole sound in percent, 0 to 100, heard at once (host/nn_audio.c, HL_OPT_VOLUME in vk_opt_ids.h)
     int audio_output = 0; // (hookshot) the speakers the game mixes for: 0 Auto (the default output's), 1 Stereo, 2 5.1; read once, at the start (host/nn_audio.c; HOS_AUDIO_CHANNELS)
     int first_person = 0;   // (fork) the view from Link's eyes, his head hidden (host/hos_main.c; HL_OPT_FIRST_PERSON)
     int fov = 100;   // (fork) the gameplay field of view, percent of the game's angle (host/oot_fov.c; HL_OPT_FOV)
     int skip_title = 0;   // (longshot) start with the most recent save, pressing through the title and its file list (host/oot_autoload.c); read at the start
     int discord = 1;   // (hookshot) the Discord status (host/discord_rpc.c): 1 on, shown while a Discord client runs on this PC
+    int multiplayer = 0;   // (heylisten) "Multiplayer (experimental)" (host/hl_coop.c): 0 off (the default), 1 host, 2 join; saved as multiplayer=, read once at the start
+    int multiplayer_port = 0;   // the UDP port: 47500 + this (0..9); saved as multiplayer_port=
     int update_check = 1;   // (heylisten) "Check for updates" (host/hos_update.c): 1 the offer at the start (the default), 0 off; saved as update_check=
     int send_perf = 0;    // (heylisten) "Send performance statistics" (gpu/vk/perf_report.cpp): 0 off (the default), 1 on; saved as send_performance_stats=
     int send_crash = 0;   // (heylisten) "Send crash reports automatically" (host/hos_crash_dialog.c): 0 off, the crash window asks (the default), 1 on; send_crash_reports=
     int debug_tools = 0;   // (hookshot) the Debug tab's tools (#785: flight, free camera, teleport, inventory): 0 off; HOS_OOT_CHEATS=1 also turns them on
+    int out_dev = 0;      // (heylisten) the Output device row: 0 the system's default, 1.. a device as host->out_name lists it (host/nn_audio.c), saved as output_device= (and its id, output_device_id=)
     int mic = 1;          // (hookshot) the ocarina's microphone: 0 Off, 1 the system's default, 2.. a device as host->mic_name lists it (host/nn_audio_in.c)
 };
 extern Options opts;
@@ -113,6 +118,9 @@ uint64_t device_vram_bytes();
 /// A first run (no dlss_model in hookshot_options.ini): the DLSS model row starts at the GPU's default (upscaler_rows.h
 /// default_model) and is written to the ini at once. NVIDIA GPUs only; a saved value is never changed
 void menu_first_run_model(uint32_t vendor_id, uint32_t device_id);
+/// (HeyListen, a proposal: RX_VK_TEX_LOW_FIRST_RUN=1, off by default) A first run, with no options file at all: the Texture resolution row starts on
+/// Low when the card's video memory is 6 GB or less (device_vram_bytes), saved to the file at once; a saved file's choice is never changed
+void menu_first_run_textures();
 /// (a test: RX_VK_TEST_VRAM_MB=<n> takes the card's VRAM as at most n MB wherever the renderer sizes something by it: the
 /// mirrors' budget, the DLSS model row's small-card preset. With RX_VK_TEST_ALLOWED_MB a large card plays a small one's whole
 /// policy. Unset: the card's own)
@@ -126,6 +134,12 @@ bool menu_is_open();
 /// Unlimited; the row (HOS_FPS_LIMIT over it). -1 in Game speed Per frame: the game's steps are whole frames of 1/60 s there,
 /// so the limit does not apply (it needs Real time)
 int menu_fps_limit();
+/// (the present pacer's thread, HL_PRESENT_PACE=3 / 4) The overlay's frame times are taken where the pictures really go out:
+/// menu_pacer_presents(true) while the pacer thread shows the frames (menu_note_frame, called at the hand-over, then leaves the
+/// overlay's times alone), menu_note_paced_present() at each of its presents. Before 27 Nov 2026 the overlay timed the hand-overs:
+/// with the pacer on its 1% low read lower than without it while 99 % of the pictures went out exactly a period apart
+void menu_pacer_presents(bool on);
+void menu_note_paced_present();
 /// The Base frame rate limit in frames a second: the game's own rate before frame generation, 0 for Off (the row; Game speed Per frame:
 /// none, as the Frame rate limit; HOS_FPS_LIMIT stands over it). With it on menu_fps_limit answers 0 (the shown rate is not held)
 int menu_base_fps();
@@ -140,7 +154,8 @@ bool hdr_forced();
 void psychov35_bank(float* out);
 bool resolution_auto();       // (the game's dynamic resolution: Resolution Auto)
 int evil_hd_now();            // (fork, after Triforce: the Evil HD row, HOS_EVIL_HD over it)
-bool fog_runs();             // (the Volumetric fog row, RX_VK_FOG over it: lowend_rule.h; fixed at the first ask)
+bool fog_runs();              // (the Volumetric fog row, RX_VK_FOG over it: lowend_rule.h; asked at each fog dispatch: the row applies at once)
+int menu_handheld_now();      // (the Handheld profile row, 0 or 1; -1 until the options file is read: host/nn_applet.c tells the game of a change)
 void menu_first_run_lowend(uint32_t vendor_id, bool integrated, bool mesh_shader);
 bool lowend_mirror_not_wait();   // (lowend_rule.h mirror_not_wait for this device: set by menu_first_run_lowend)   // (the Minimum preset and the fog off on a low-end GPU: lowend_rule.h)
 int resolution_scale();       // (the fixed path's scale in 1/10000: the Resolution row's, as a twelfth of the output)

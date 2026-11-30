@@ -20,6 +20,7 @@
 #include <psapi.h>
 #if defined(__linux__)
 #include <malloc.h>
+#include <unistd.h>   // (sysconf: system_ram_bytes)
 #endif
 #include <atomic>
 #include <chrono>
@@ -41,6 +42,7 @@
 #include "vk_ledger.h"   // (RX_VK_LEDGER)
 #include "vk_menu.h"
 #include "vk_draw.h"
+#include "commit_grow_rule.h"   // (COMMIT1: RX_VK_COMMIT_GROW's rule)
 #include "linux_pressure.h"   // (Longshot f1b17d59: /proc/meminfo's reserves and the budget hold)
 #include "vk_gprof.h"
 #include "vk_dump.h"
@@ -59,14 +61,17 @@
 #include "shaders/astc_bc_encode_comp_spv.h"
 #include "bc_levels.h"
 #include "vk_bc_disk.h"   // (TEXCACHE: the BC blocks on disk between sessions)
+#include "bc_disk_sync.h"   // (JOBS1: RX_VK_BC_DISK_SYNC's rule)
 #include "vk_paths.h"
 #include "msync_diff.h"   // (TICK-051: the BC cache's content hash)
 #include "astc_bc_policy.h"
 #include "astc_cpu_policy.h"
+#include "tex_low.h"   // (HeyListen: the Texture resolution option's Low)
 #include "drawn_writeback.h"
 #include "keep_rendered.h"
 #include "target_overlap.h"
 #include "target_pool.h"
+#include "vram_allowance.h"   // (Longshot 8941d01b4: the budget's floor gives way past the allowance)
 #include "dead_targets.h"
 #include "gpu_write_history.h"
 #include "host_shaders/block_linear_unswizzle_2d_comp_spv.h"
@@ -227,6 +232,35 @@ bool remade_skip_old() {
     static const bool on = getenv("RX_VK_REMADE_SKIP") && atoi(getenv("RX_VK_REMADE_SKIP")) != 0;
     return on;
 }
+// (RX_VK_BLOCK_RECLAIM, block_reclaim below) the textures it evicted, by evicted_key, and when: one uploaded again later is counted,
+// the cost of the blocks given back
+std::mutex reclaimed_mu;
+std::unordered_map<uint64_t, uint64_t> reclaimed_at;   // (evicted_key -> frame)
+std::atomic<uint64_t> st_reclaim_remade{0}, st_reclaim_remade_soon{0};
+void reclaim_note_upload(const Texture& tex) {   // (a texture's first upload)
+    std::lock_guard lk(reclaimed_mu);
+    if (reclaimed_at.empty()) return;
+    const auto it = reclaimed_at.find(evicted_key(tex.gpu, tex.width, tex.height, tex.nvn_format));
+    if (it == reclaimed_at.end()) return;
+    st_reclaim_remade++;
+    if (frame_no - it->second < 3600) st_reclaim_remade_soon++;
+    reclaimed_at.erase(it);
+}
+
+// ---- (HeyListen, 2026-11-22) the Texture resolution option: Low leaves out the top level of large decoded ASTC textures ----
+// A 4 GB card (an RX 580, issue 124) held 1.4-1.5 GB of decoded ASTC beside 650 MB of render targets and went over what the driver
+// allows. Each top level left out is a quarter of the texture (tex_low.h). Applies from the start (a Graphics row that takes a
+// restart; RX_VK_TEX_LOW=1 or 0 for one run), to the textures made after it; RX_VK_TEX_LOW_DIM=<texels> moves the size from which a
+// texture is large (1024)
+bool texture_low_on() {
+    static const bool on = opts.tex_low != 0;
+    return on;
+}
+uint32_t texture_low_min_dim() {
+    static const uint32_t dim = getenv("RX_VK_TEX_LOW_DIM") ? (uint32_t)std::max(0, atoi(getenv("RX_VK_TEX_LOW_DIM"))) : tex_low::kDefaultMinDim;
+    return dim;
+}
+std::atomic<uint64_t> st_low_textures{0}, st_low_saved{0};   // (textures that lost levels, the bytes their kept format would have taken)
 
 struct Dead {
     uint64_t value;
@@ -282,6 +316,37 @@ static bool commit_headroom(uint64_t* free_bytes) {
     *free_bytes = m.ullAvailPageFile;
     return true;
 }
+// (COMMIT1, RX_VK_COMMIT_GROW, 0: off) Windows only. A system-managed page file grows when a commit request does not fit, but the
+// reserve above keeps the charge under the limit, so none ever fails and the textures are cut for the whole session. Near the limit
+// a detached helper thread (never the render thread: the commit may wait while Windows extends the file) commits a block, gives it
+// back at once, and reads the limit again (commit_grow_rule.h: the size, one try every 10 s, none after 6 in a row that did not raise
+// the limit). The textures' cut stays as it is: with more commit left it stops by itself.
+#ifdef _WIN32
+static std::atomic<bool> commit_grow_busy{false};
+static commit_grow_rule::State commit_grow_state;
+static bool commit_grow_on() {
+    static const bool v = !getenv("RX_VK_COMMIT_GROW") || atoi(getenv("RX_VK_COMMIT_GROW")) != 0;
+    return v;
+}
+static uint64_t commit_limit_now() {
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? (uint64_t)m.ullTotalPageFile : 0;
+}
+static void commit_grow_try(uint64_t size) {
+    const uint64_t before = commit_limit_now();
+    if (void* p = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS)) VirtualFree(p, 0, MEM_RELEASE);
+    const uint64_t after = commit_limit_now();
+    const int k = commit_grow_rule::finished(commit_grow_state, before, after);
+    if (!k)
+        logf("vk: commit limit near: asked Windows for %llu MB more commit: the limit went from %llu to %llu MB (the page file grew)",
+             (unsigned long long)(size >> 20), (unsigned long long)(before >> 20), (unsigned long long)(after >> 20));
+    else
+        logf("vk: commit limit near: Windows gave no more commit (the limit stays %llu MB; try %d of %d)",
+             (unsigned long long)(after >> 20), k, commit_grow_rule::kMaxFailed);
+    commit_grow_busy.store(false);
+}
+#endif
 // (Longshot f1b17d59) Linux's physical reserve (RX_VK_AVAIL_RESERVE_MB, 1536 MB by default, 0: off) and the sample that
 // texture_frame takes of /proc/meminfo. The latest shortfall (bytes) and its sample number are published here for
 // vk_memory.cpp's imports_give_back, which must not read a file under pools_mu: linux_pressure_shortfall below. Nothing off
@@ -531,6 +596,7 @@ struct Staging {
     VkBuffer buffer = VK_NULL_HANDLE;
     uint64_t offset = 0;
     uint8_t* data = nullptr;
+    VmaAllocation allocation = nullptr;
 };
 uint64_t completed_value = 0;
 // (GPU writes into guest memory by buffers: GPU address -> (end, the submission that wrote it last))
@@ -553,13 +619,15 @@ bool write_history_on() {
 uint64_t gpu_wrote_into(Texture& tex);
 namespace {
 Staging staging(uint64_t n, uint64_t align = 256) {
+    // Separate slices may already be read by submitted parallel segments. A flush must not share their cache atom.
+    align = std::max<uint64_t>(align, dev.props.limits.nonCoherentAtomSize);
     for (Arena& a : arenas) {   // the current one first, then any whose readers completed
         if (a.value == rec_value) {
             const uint64_t at = (a.used + align - 1) & ~(align - 1);
             if (at + n <= a.size) {
                 a.used = at + n;
                 a.used_at = std::chrono::steady_clock::now();
-                return {a.buffer, at, a.mapped + at};
+                return {a.buffer, at, a.mapped + at, a.allocation};
             }
         }
     }
@@ -567,7 +635,7 @@ Staging staging(uint64_t n, uint64_t align = 256) {
         if (a.value != rec_value && a.value <= completed_value && a.size >= n) {
             a.value = rec_value, a.used = n;
             a.used_at = std::chrono::steady_clock::now();
-            return {a.buffer, 0, a.mapped};
+            return {a.buffer, 0, a.mapped, a.allocation};
         }
     }
     Arena a;
@@ -593,7 +661,7 @@ Staging staging(uint64_t n, uint64_t align = 256) {
     static int logged;
     if (logged++ < 4 || arenas.size() % 16 == 0)
         logf("vk: staging arenas: %zu (%llu MB in this one)", arenas.size(), (unsigned long long)(a.size >> 20));
-    return {a.buffer, 0, a.mapped};
+    return {a.buffer, 0, a.mapped, a.allocation};
 }
 
 // ---- the GPU ASTC decoder (Eden's) ----
@@ -741,11 +809,30 @@ constexpr uint32_t kBcDim = 2048, kBcLayers = 8;   // the scratch: the largest l
 /// The scratch's layers (Longshot #384: it held 8 whatever a run used, 140 of its 160 MB never written on one-layer runs): 8
 /// when the batched transcodes (TICK-051) can use them, 1 on a card with under 8 GB of video memory (20 MB, not 160: the batch
 /// is a load-time speed-up, off there), RX_VK_BC_LAYERS=<n> (1 to 8) over both. Called once the device is made
+/// The machine's RAM (0 when not known)
+uint64_t system_ram_bytes() {
+    uint64_t ram = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (GlobalMemoryStatusEx(&ms)) ram = ms.ullTotalPhys;
+#elif defined(__linux__)
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && page > 0) ram = (uint64_t)pages * (uint64_t)page;
+#endif
+    return ram;
+}
+/// (MESH1) an integrated GPU without mesh shaders: the class texcache_pack.h's bc_layers_for and bc_cache_mb_for decide for
+bool integrated_no_mesh() { return dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && !dev.mesh_shader; }
 uint32_t bc_layers() {
     static const uint32_t n = [] {
         if (const char* e = getenv("RX_VK_BC_LAYERS")) return std::clamp<uint32_t>((uint32_t)atoi(e), 1u, kBcLayers);
-        const uint64_t vram = device_vram_bytes();
-        return vram && vram < (8ull << 30) ? 1u : kBcLayers;
+        const uint32_t v = texcache::bc_layers_for(device_vram_bytes(), dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+                                                   dev.mesh_shader, system_ram_bytes());
+        if (integrated_no_mesh())
+            logf("vk: the BC3 scratch: %u layer%s (an integrated GPU without mesh shaders, %llu MB of RAM: 8 from 12 GB; RX_VK_BC_LAYERS)", v,
+                 v == 1 ? "" : "s", (unsigned long long)(system_ram_bytes() >> 20));
+        return std::min(v, kBcLayers);
     }();
     return n;
 }
@@ -1334,6 +1421,7 @@ struct BcCacheEntry {
     VkBuffer buf = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
     uint64_t bytes = 0, last_value = 0, tick = 0;
+    int64_t used_ns = 0;   // (FOOT2: when it last served or was stored, for RX_VK_BC_CACHE_IDLE_S)
     uint64_t made_value = 0;   // (the submission that writes its blocks: read only once the GPU is done with it. The parallel
                                // replay's segments are queued in their order, not in the order they record: a hit in an
                                // earlier segment of the same submission would copy blocks not yet written)
@@ -1346,7 +1434,12 @@ std::vector<BcCacheEntry> bcc_dead;               // (bcc_mu; freed once the GPU
 uint64_t bcc_bytes = 0, bcc_tick = 0;
 std::atomic<int64_t> st_bcc_hits{0}, st_bcc_stores{0}, st_bcc_hit_bytes{0};
 uint64_t bcc_cap() {
-    static const uint64_t v = (uint64_t)(getenv("RX_VK_BC_CACHE_MB") ? std::max(0, atoi(getenv("RX_VK_BC_CACHE_MB"))) : 1024) << 20;
+    // (MESH1: 512 on an integrated GPU without mesh shaders with less than 16 GB of RAM, texcache_pack.h bc_cache_mb_for)
+    static const uint64_t v = [] {
+        const int def = (int)texcache::bc_cache_mb_for(dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, dev.mesh_shader,
+                                                       system_ram_bytes());
+        return (uint64_t)(getenv("RX_VK_BC_CACHE_MB") ? std::max(0, atoi(getenv("RX_VK_BC_CACHE_MB"))) : def) << 20;
+    }();
     return v;
 }
 // (HeyListen, 2026-11-14) RX_VK_BC_CACHE_LAZY=1 (the default on cards the driver allows more than 9.5 GB of; 0: every
@@ -1398,6 +1491,25 @@ void bcc_trim_locked() {
         bcc_dead.push_back(old->second);
         bcc.erase(old);
     }
+}
+int64_t bcc_now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// (FOOT2) RX_VK_BC_CACHE_IDLE_S=<seconds> (0: off, the default): an entry not served for that long goes, so that the cache holds what
+// the zone in play uses and not every zone's textures of the session (1 GB of host-cached RAM in the end, 28 blocks of 64 MB). FOOT2's
+// ten-minute tour at 120 s: 50 MB saved for 6.8 GB more copied back from the transcoder (the tour comes back to its zones)
+void bcc_trim_idle() {
+    static const int64_t idle = (getenv("RX_VK_BC_CACHE_IDLE_S") ? std::max(0, atoi(getenv("RX_VK_BC_CACHE_IDLE_S"))) : 0) * 1000000000LL;
+    if (!idle) return;
+    const int64_t now = bcc_now_ns();
+    std::lock_guard lk(bcc_mu);
+    int n = 0;
+    for (auto it = bcc.begin(); it != bcc.end();) {
+        if (now - it->second.used_ns <= idle) { ++it; continue; }
+        bcc_bytes -= it->second.bytes;
+        bcc_dead.push_back(it->second);
+        it = bcc.erase(it);
+        n++;
+    }
+    if (n) logf("vk: BC cache: %d entries not served for %lld s let go, %zu left, %llu MB", n, (long long)(idle / 1000000000LL), bcc.size(), (unsigned long long)(bcc_bytes >> 20));
 }
 // ---- (TEXCACHE) the BC disk cache's side here (vk_bc_disk.h): the pool its reads ahead land in, the transcodes waiting to be written ----
 // perf/bc7c ran 78 fps against 112 with its disk cache on (any arm, cold or warm) on the RTX 5070. What it did that this does not:
@@ -1534,6 +1646,62 @@ BcCacheEntry bcd_take(uint64_t key, uint64_t size) {
     BcCacheEntry e = it->second;
     bcd_pool.erase(it);
     bcd_pool_bytes -= e.bytes;
+    return e;
+}
+// (JOBS1) RX_VK_BC_DISK_SYNC=1 / 0 (unset: on for an integrated GPU, off otherwise: a discrete GPU transcodes such a texture in
+// milliseconds, and the read on the render thread could add a hitch there), RX_VK_BC_DISK_SYNC_MB=<MB> (16 by default): a texture of that many MB of
+// blocks or more, whose whole record of blocks the disk cache has but has not read ahead into its pool, is read from the disk at once
+// on the render thread instead of transcoded on the GPU. Anything else takes the old path, unchanged: a texture under the size, a key
+// the disk does not have (a cold or missing cache), the disk cache off, a record whose read or hash check fails, a pack rotated during
+// the read. The read-ahead pool is not used for it (a full pool, as here, does not stop it: the buffer is its own, let go once the
+// GPU has copied it). Why: the laptop (Ryzen 7 5700U, Vega 8): Hyrule Field's two 1365 x 1365 x 90 terrain arrays are uploaded 3 to 7
+// times as play begins (the game streams their layers in: each state a key the disk has, none read ahead in time: the pool full), and
+// each GPU decode + BC encode of one (56.5 MB of ASTC) kept the GPU busy ~2.8 s: the CPU's reads of GPU results waited for that
+// submission and the game froze 8-20 s, or the GPU was reset (VK_ERROR_DEVICE_LOST in 5 of 10 starts). A read of such a record is
+// 0.09-0.4 s of the render thread (JOBS1, 10 starts a side: the long frame 1.4-1.8 s against 7.9-20.6 s or a lost device)
+bool bcd_sync_wanted(uint64_t size) {
+    static const char* const e = getenv("RX_VK_BC_DISK_SYNC");
+    static const bool integrated = dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    static const uint64_t min_bytes = bc_disk_sync::min_bytes(getenv("RX_VK_BC_DISK_SYNC_MB"));
+    static const bool logged = [] {
+        const bool v = bc_disk_sync::on(e, integrated);
+        logf("vk: BC disk cache: textures of %llu MB and up read from the disk at once, not transcoded on the GPU: %s", (unsigned long long)(min_bytes >> 20),
+             e && *e ? (v ? "on (RX_VK_BC_DISK_SYNC=1)" : "off (RX_VK_BC_DISK_SYNC=0)")
+                     : (v ? "on: integrated GPU" : "off: not an integrated GPU, RX_VK_BC_DISK_SYNC=1 turns it on"));
+        return true;
+    }();
+    (void)logged;
+    return bc_disk_sync::wanted(e, integrated, size, min_bytes);
+}
+std::atomic<int64_t> st_bcd_sync_n{0}, st_bcd_sync_fail{0}, st_bcd_sync_bytes{0}, st_bcd_sync_ns{0}, st_bcd_sync_max_ns{0};
+/// (JOBS1) the blocks of key read from the disk now into a buffer of their own (the caller lets it go once its copy is done); empty
+/// when the disk does not have them or the read failed (a transcode follows, as before)
+BcCacheEntry bcd_read_now(uint64_t key, uint64_t size) {
+    const auto steady_ns = [] {
+        return (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const int64_t t0 = steady_ns();
+    BcCacheEntry e;
+    e.bytes = size;
+    bool ok;
+    {
+        MemKindScope mem_kind_(MemKind::BcCache);
+        ok = create_buffer_cached(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, e.buf, e.alloc, &e.mapped);
+    }
+    if (ok && !bcdisk::read_now(key, (uint32_t)size, (uint8_t*)e.mapped)) destroy_buffer(e.buf, e.alloc), ok = false;
+    if (ok) flush_mapped(e.alloc, size);
+    const int64_t ns = steady_ns() - t0;
+    if (!ok) {
+        st_bcd_sync_fail.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
+    const int64_t n = st_bcd_sync_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    st_bcd_sync_bytes.fetch_add((int64_t)size, std::memory_order_relaxed), st_bcd_sync_ns.fetch_add(ns, std::memory_order_relaxed);
+    if (ns > st_bcd_sync_max_ns.load(std::memory_order_relaxed)) st_bcd_sync_max_ns.store(ns, std::memory_order_relaxed);
+    if (n <= 20 || n % 100 == 0)
+        logf("vk: BC disk cache: %.1f MB read at once in %.1f ms, not transcoded (%lld so far, %.0f MB, %.0f ms in all, the longest %.1f ms; %lld failed)",
+             size / 1048576.0, ns / 1e6, (long long)n, st_bcd_sync_bytes.load() / 1048576.0, st_bcd_sync_ns.load() / 1e6,
+             st_bcd_sync_max_ns.load() / 1e6, (long long)st_bcd_sync_fail.load());
     return e;
 }
 void bcd_hooks() {
@@ -1681,7 +1849,7 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
             std::lock_guard lk(bcc_mu);
             auto it = bcc.find(cache_key);
             if (it != bcc.end() && it->second.bytes == bcc_size(tex, pieces) && it->second.made_value <= completed_value) {
-                it->second.tick = ++bcc_tick;
+                it->second.tick = ++bcc_tick, it->second.used_ns = bcc_now_ns();
                 it->second.last_value = std::max(it->second.last_value, rec_value);
                 hit = it->second;
             } else {   // (a transcode follows: of bytes transcoded before, or not)
@@ -1697,6 +1865,7 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
             bcd_hooks();
             const uint64_t size = bcc_size(tex, pieces);
             hit = bcd_take(disk_key, size);
+            if (!hit.buf && bcd_sync_wanted(size)) hit = bcd_read_now(disk_key, size);   // (JOBS1: read here, not transcoded)
             if (hit.buf) {
                 from_disk = tl_disk_hit = true;
                 hit.last_value = rec_value;
@@ -1757,6 +1926,7 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         if (zero_fill && n < tail) std::memset(s.data + k * tail + n, 0, tail - n);
     }
     const uint64_t staged = tail * layers.size();
+    flush_mapped_range(s.allocation, s.offset, staged);   // (encoded blocks read by the GPU decoder, not necessarily coherent)
     st_bytes += (int64_t)staged;
     if (check_alpha) {
         if (alpha) {
@@ -1796,7 +1966,7 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
                 bool kept = false;
                 {
                     std::lock_guard lk(bcc_mu);
-                    entry.tick = ++bcc_tick;
+                    entry.tick = ++bcc_tick, entry.used_ns = bcc_now_ns();
                     if (cache_key) {
                         auto [it, fresh] = bcc.emplace(cache_key, entry);
                         if (fresh) {
@@ -2652,7 +2822,12 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                 const uint32_t px_h = std::min(g.h - y0 * (uint32_t)tex.block_h, th * (uint32_t)tex.block_h);
                 const uint64_t out_bytes = tex.astc ? (uint64_t)g.w * px_h * g.d * 4 : (uint64_t)g.tw * th * g.td * out_bpb;
                 const Staging st = staging((out_bytes + 15) & ~15ull, 16);
-                if (!st.buffer) return false;
+                if (!st.buffer) {
+                    // (the sparse binds queued by the rows before are this image's: bound now, not left in sparse_binds
+                    // for the next flush, which binds them into another texture's image)
+                    texture_resident_flush(&tex);
+                    return false;
+                }
                 if (buffer && st.buffer != buffer && !copies.empty()) {   // (a new arena: copy what the last one holds)
                     texture_resident_flush(&tex);
                     checkpoint_mark(upload_cmd(), tex.gpu, 'u');
@@ -2798,6 +2973,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                             }
                     if (!some) continue;
                 }
+                flush_mapped_range(st.allocation, st.offset, out_bytes);   // (all CPU conversion workers joined before publication)
                 VkBufferImageCopy c{};
                 c.bufferOffset = st.offset;
                 c.bufferRowLength = tex.astc ? g.w : g.tw * tex.block_w;
@@ -2975,6 +3151,15 @@ std::atomic<int> st_no_attach_made{0}, st_no_attach_upgraded{0};
 
 /// (as_target: texture_get's for a render target or a copy's destination, not for sampling: its image goes to the render targets'
 /// blocks, and to the target pool when its texture goes)
+/// (hookshot) a size and sample count Vulkan can make on this GPU: they come from the game's texture (its width a u32 it
+/// reads from a file), and past the device's limits vkCreateImage is undefined, and the uploads' buffers grew with them
+bool texture_size_ok(VkImageType type, uint32_t w, uint32_t h, uint32_t z, uint32_t layers, int samples) {
+    const VkPhysicalDeviceLimits& lim = dev.props.limits;
+    const uint32_t most = type == VK_IMAGE_TYPE_1D ? lim.maxImageDimension1D
+                        : type == VK_IMAGE_TYPE_3D ? lim.maxImageDimension3D : lim.maxImageDimension2D;
+    return w <= most && h <= most && z <= lim.maxImageDimension3D && layers <= lim.maxImageArrayLayers &&
+           (samples <= 1 || samples == 2 || samples == 4 || samples == 8 || samples == 16);
+}
 Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw, int bh, int bpb, bool as_target) {
     PROF_EXACT();   // (texture_get's slow path: PROF_TEXGET samples the rest)
     auto tex = std::make_unique<Texture>();
@@ -3018,6 +3203,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     const uint32_t max_dim = std::max({x.width, x.height, x.depth});
     const uint32_t max_levels = 1 + (uint32_t)std::floor(std::log2((double)max_dim));
     x.levels = nvn_tex_is_linear(&d) ? 1 : std::clamp<uint32_t>(d.levels, 1, max_levels);
+    uint64_t low_px = 0;   // (the texels the Texture resolution option's Low left out, all layers: the bytes it saves)
     {   // huge textures leave out their top levels: wider than RX_VK_TEX_MAX_DIM (default 2048) once they would take
         // 64 MB, and down to RX_VK_TEX_MAX_MB (default 512) whatever their size (MKW's terrain material arrays are
         // 8192 x 8192 x 68 ASTC: 24 GB as RGBA8)
@@ -3059,6 +3245,26 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
             x.depth = std::max(1u, x.depth >> x.skip);
             x.levels -= x.skip;
         }
+        // (HeyListen, the Texture resolution option: Low leaves out the top level of a large decoded ASTC texture that has a mip
+        // chain (two from 4096 texels), tex_low.h. The upload, the views and the copies already follow `skip` as they do for the
+        // huge ones above; what the GPU renders into, and any texture that is not ASTC, keeps every level)
+        if (astc && !x.sparse && x.type == VK_IMAGE_TYPE_2D && d.samples <= 1 && texture_low_on()) {
+            const uint32_t n = tex_low::levels_dropped(x.width, x.height, x.levels, 0, texture_low_min_dim());
+            for (uint32_t l = 0; l < n; l++)
+                low_px += (uint64_t)std::max(1u, x.width >> l) * std::max(1u, x.height >> l) * x.layers;
+            if (n) {
+                x.low_skip = n, x.skip += n;
+                x.width = std::max(1u, x.width >> n), x.height = std::max(1u, x.height >> n);
+                x.levels -= n;
+            }
+        }
+    }
+    if (!texture_size_ok(x.type, x.width, x.height, x.depth, x.layers, d.samples)) {
+        static int logged;
+        if (logged++ < 16)
+            logf("vk: texture %#llx %ux%ux%u x%u samples %d (NVN %#x): larger than this GPU's images, not made",
+                 (unsigned long long)t->gpu, x.width, x.height, x.depth, x.layers, d.samples, d.format);
+        return nullptr;
     }
     x.samples = d.samples > 1 ? (VkSampleCountFlagBits)d.samples : VK_SAMPLE_COUNT_1_BIT;
     {   // (decoded ASTC as BC3: 2D, at most the scratch's size; from blocks of 6 x 6 texels up (2.25 bits a texel or
@@ -3107,7 +3313,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
             return false;
         }();
         static const bool rgba8_instead = getenv("RX_VK_UNEVEN_RGBA8") != nullptr;
-        const bool bc_candidate = astc && !(x.skip && x.layers == 1) && x.type == VK_IMAGE_TYPE_2D &&
+        const bool bc_candidate = astc && !(x.skip > x.low_skip && x.layers == 1) && x.type == VK_IMAGE_TYPE_2D &&
                                   x.samples == VK_SAMPLE_COUNT_1_BIT && x.width <= kBcDim && x.height <= kBcDim &&
                                   px * x.layers * 4 >= min_bytes;
         if (bc_candidate && uneven && amd_fix) {
@@ -3198,7 +3404,19 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         // stayed zero, and the foliage's dithered LOD crossfade, which reads them, left trees bare at mid distance, #1151.
         // 3D images take the usage on the driver's word for the 2D one: the query does not cover 2D_ARRAY_COMPATIBLE's
         // per-slice attachment views)
-        if (format_props(raw).optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+        // (issue 144, GTX 1060 3GB, NVIDIA driver 0x914fc000: the driver takes the usage and the views, and the first area's
+        // load loses the device inside these draws, both runs, with the checkpoints on 53509044401d78d2; left out (no usage, so
+        // no view: draw.cpp's default rule skips the pass) the game plays, with the known cost of #1151: trees bare at mid
+        // distance. By default on NVIDIA GPUs without mesh shaders (Pascal and older); RX_VK_BC_RAW_TARGET=1 / 0 decides over it)
+        static const bool raw_target = [] {
+            const char* e = getenv("RX_VK_BC_RAW_TARGET");
+            if (e) return atoi(e) != 0;
+            const bool off = dev.props.vendorID == 0x10de && !dev.mesh_shader;
+            if (off) logf("vk: BC images are not made raw colour attachments on this GPU (an NVIDIA GPU without mesh shaders: issue 144); "
+                          "the noise volumes' pass is left out (RX_VK_BC_RAW_TARGET=1: made)");
+            return !off;
+        }();
+        if (raw_target && (format_props(raw).optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
             // (asked with the flags a 3D image is made with below; a refused image is made again without the usage)
             const VkImageCreateFlags asked = flags | (x.type != VK_IMAGE_TYPE_3D ? 0u
                 : VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | (dev.view_2d_of_3d ? VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT : 0u));
@@ -3304,8 +3522,9 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                  (ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT, x.usage = ci.usage, x.ci_key = image_key(ci), create_image(ci, x.image, x.allocation, big)))) {
         static int logged;
         if (logged++ < 16)
-            logf("vk: image %ux%ux%u x%u levels %u format %d (NVN %#x) not made", x.width, x.height, x.depth, x.layers,
-                 x.levels, (int)x.format, d.format);
+            logf("vk: image %ux%ux%u x%u levels %u format %d (NVN %#x) not made (the driver's last error on this thread: %d)", x.width,
+                 x.height, x.depth, x.layers, x.levels, (int)x.format, d.format, (int)trace_last_error());
+        trace_note(1500, ((uint64_t)x.width << 32) | x.height, ((uint64_t)x.format << 32) | (uint32_t)x.levels);
         return nullptr;
     }
     // what it costs: the level chain's texels
@@ -3315,6 +3534,10 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     const uint32_t texel = x.bc || is_bc(x.format) ? 1 : astc ? 4 : std::max(1, from ? (from == 3 ? 4 : from == 6 ? 8 : 16) : bpb);
     x.bytes = x.sparse ? 0 : px * x.layers * texel * x.samples;   // (a sparse image's: as its layers are bound)
     if (half_byte_bc(x.format)) x.bytes /= 2;   // (TICK-031: BC1 and BC4, 8 bytes a block)
+    if (x.low_skip) {   // (Texture resolution Low: what the levels left out would have taken in this format)
+        const uint64_t saved = low_px * texel / (half_byte_bc(x.format) ? 2 : 1);
+        st_low_textures++, st_low_saved += saved;
+    }
     // (the budget counts what the allocator gave it: the texels' 8% short of that over a scene's 2000 textures, 3228 MB counted for 3504
     // MB held, and a budget of 4035 MB took 4300. RX_VK_COUNT_BY_ESTIMATE=1: the texels)
     static const bool by_estimate = getenv("RX_VK_COUNT_BY_ESTIMATE") != nullptr;
@@ -4303,6 +4526,7 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
                      tex->nvn_format, (unsigned long long)n);
         }
     }
+    if (!tex->uploaded && block_reclaim_on()) reclaim_note_upload(*tex);   // (RX_VK_BLOCK_RECLAIM: made again after it?)
     watch_tex(tex, owned ? "sampled, over rendered storage" : "sampled, uploaded");
     if (owned && !texture_dirty(*tex, owned, dirty)) {
         tex->uploaded = true;
@@ -5854,10 +6078,21 @@ void texture_gpu_wrote(uint64_t gpu, uint64_t size) {
         it->second.second = rec_value;
         return;
     }
-    for (auto e = gpu_wrote.lower_bound(lo); e != gpu_wrote.end() && e->first < hi;)   // (ranges it covers)
-        e = e->second.first <= hi ? gpu_wrote.erase(e) : std::next(e);
+    // (the records are kept apart, each part of the memory in one: gpu_wrote_into looks back at only the one record before a
+    // texture, and an older write that a later, smaller one sat inside was missed. One this write lands in keeps what is left
+    // of it before and after, with its own submission)
+    auto e = gpu_wrote.lower_bound(lo);
+    if (e != gpu_wrote.begin() && std::prev(e)->second.first > lo) {
+        const auto [end, value] = std::prev(e)->second;
+        std::prev(e)->second.first = lo;
+        if (end > hi) gpu_wrote[hi] = {end, value};
+    }
+    while (e != gpu_wrote.end() && e->first < hi) {
+        if (e->second.first > hi) gpu_wrote[hi] = e->second;
+        e = gpu_wrote.erase(e);
+    }
     gpu_wrote[lo] = {hi, rec_value};
-    if (gpu_wrote.size() > 65536) gpu_wrote.erase(gpu_wrote.begin());
+    while (gpu_wrote.size() > 65536) gpu_wrote.erase(gpu_wrote.begin());   // (a write inside one adds two)
 }
 /// A finished GPU write into the texture's storage it was not uploaded after: its submission (0: none). The caller notes it as seen
 /// once the upload took it (RX_VK_WRITE_HISTORY=0: noted here, as before)
@@ -6385,12 +6620,166 @@ void texture_complete_writes(uint64_t completed) {
     std::lock_guard lk(gpu_wrote_mu);
     gpu_hist.complete(completed);
 }
+
+// ---- (HeyListen, 2026-11-16) RX_VK_BLOCK_RECLAIM=1 (default 0): the textures' image blocks given back ----
+// VMA gives a 128 MB block of the textures' pool back only when its last image goes, and the texture budget evicts by age, not by
+// block: over the owner's 45-minute session (play8, 17 zones) the pool's blocks went 128 MB -> 4,096 MB while the images in them
+// moved between 0.3 and 2.2 GB (676 MB in 32 blocks at the end), "free in VMA blocks" 0.2 -> 3.6 GB of the 9.6 GB the driver
+// counted (89% of what it allows), and the driver's system-memory commit beside VRAM follows the blocks (memory-boundary.md 20 (b)).
+// Here, every 60 presents while the pool's blocks hold RX_VK_BLOCK_RECLAIM_FREE_MB (512) or more free: a block every image of which
+// is a texture uploaded from the game's memory (never drawn by the GPU, so made again from that memory if it is wanted again, as
+// any evicted one is), unused for RX_VK_BLOCK_RECLAIM_UNUSED presents (1800) and done on the GPU, has those textures evicted, the
+// least filled blocks first, RX_VK_BLOCK_RECLAIM_MB (256) of textures a pass at most. Their images are not kept as spares, and
+// they do not start the BC cache's storing (bcc_evicting): they are not the budget's. A block holding any other image (one used
+// lately, one the GPU drew, the upscaler's) stays. The line "vk: image blocks given back" says what is held and why
+// (small cards, 2026-11-21, issue 118: on the cards the driver allows 6.5 GB or less of, a 3050 Ti Laptop allowed 3370 MB held
+// 415 MB free in the blocks beside 1.8 GB of textures and was paged, so it is on by default there with RX_VK_BLOCK_RECLAIM_FREE_MB
+// 128; RX_VK_BLOCK_RECLAIM=0 turns it off, =1 forces it on any card)
+bool block_reclaim_small_card() {
+    static const bool v = [] {
+        uint64_t used = 0, allowed = 0;
+        return vram_usage(&used, &allowed) && allowed && allowed <= (6ull << 30) + (512ull << 20);
+    }();
+    return v;
+}
+bool block_reclaim_on() {
+    static const bool v = [] {
+        const char* e = getenv("RX_VK_BLOCK_RECLAIM");
+        if (e && *e) return atoi(e) != 0;
+        /* (OLD1, 27 Nov) off by default everywhere until measured: the small-card rule (block_reclaim_small_card, 6.5 GB or
+           less allowed) has no recorded numbers yet (VRAM4 stopped before measuring it), and the owner put the default flip of
+           batch C after the release. RX_VK_BLOCK_RECLAIM=1 turns it on, with the small card's 128 MB free threshold there */
+        return false;
+    }();
+    return v;
+}
+namespace {
+int64_t st_reclaim_blocks = 0, st_reclaim_textures = 0;
+uint64_t st_reclaim_bytes = 0;
+void block_reclaim(uint64_t completed) {
+    static const uint64_t min_unused = getenv("RX_VK_BLOCK_RECLAIM_UNUSED")
+                                           ? (uint64_t)std::max(120, atoi(getenv("RX_VK_BLOCK_RECLAIM_UNUSED"))) : 1800;
+    static const uint64_t free_min = (uint64_t)(getenv("RX_VK_BLOCK_RECLAIM_FREE_MB")
+                                                    ? std::max(0, atoi(getenv("RX_VK_BLOCK_RECLAIM_FREE_MB"))) : block_reclaim_small_card() ? 128 : 512) << 20;
+    static const uint64_t pass_max = (uint64_t)(getenv("RX_VK_BLOCK_RECLAIM_MB")
+                                                    ? std::max(16, atoi(getenv("RX_VK_BLOCK_RECLAIM_MB"))) : 256) << 20;
+    static bool told = false;
+    if (!told) {
+        told = true;
+        logf("vk: the textures' image blocks given back (RX_VK_BLOCK_RECLAIM=1; off by default): a block whose images are all textures uploaded "
+             "from memory, unused %llu presents, evicted while the blocks hold %llu MB free or more (%llu MB a pass at most)",
+             (unsigned long long)min_unused, (unsigned long long)(free_min >> 20), (unsigned long long)(pass_max >> 20));
+    }
+    const bool report = frame_no % 600 == 0;
+    static uint64_t next_look = 0;   // (after a look that found no block to give back: the next in 600 presents)
+    if (frame_no < next_look && !report) return;
+    std::unordered_map<VkDeviceMemory, uint32_t> images;
+    uint64_t block_bytes = 0, alloc_bytes = 0;
+    image_blocks_now(images, &block_bytes, &alloc_bytes);
+    const uint64_t free_bytes = block_bytes - std::min(block_bytes, alloc_bytes);
+    if (free_bytes < free_min && !report) return;
+    // (each block's textures: those that may go, and how many images of the block are not such a texture)
+    struct Block { uint32_t may = 0; uint64_t bytes = 0; std::vector<Texture*> texs; };
+    std::unordered_map<VkDeviceMemory, Block> by;
+    uint32_t used_lately = 0, drawn = 0;   // (images keeping a block: a texture used within min_unused, one the GPU drew)
+    std::unordered_map<VkDeviceMemory, bool> held_by_use;
+    for (auto& kv : textures) {
+        Texture* t = kv.second.get();
+        if (!t->allocation || t->sparse || t->pool_key) continue;
+        const VkDeviceMemory m = image_block_of(t->allocation);
+        if (!m) continue;
+        const bool lately = frame_no - t->last_frame < min_unused || t->last_value > completed;
+        if (t->gpu_written || lately || t->remake) {
+            (t->gpu_written ? drawn : used_lately)++;
+            held_by_use[m] = true;
+            continue;
+        }
+        Block& b = by[m];
+        b.may++, b.bytes += t->bytes + t->pad, b.texs.push_back(t);
+    }
+    std::vector<std::pair<uint64_t, VkDeviceMemory>> ready;   // (bytes, block): every image of it a texture that may go
+    uint64_t ready_bytes = 0;
+    for (auto& [m, b] : by) {
+        const auto n = images.find(m);
+        if (n == images.end() || n->second != b.may || held_by_use.count(m)) continue;
+        ready.push_back({b.bytes, m});
+        ready_bytes += b.bytes;
+    }
+    if (report) {
+        uint32_t other = 0;   // (blocks held by images no texture owns: the upscaler's, scratch, spares)
+        for (const auto& [m, n] : images) {
+            const auto b = by.find(m);
+            if (!held_by_use.count(m) && (b == by.end() || b->second.may != n)) other++;
+        }
+        logf("vk: image blocks given back (RX_VK_BLOCK_RECLAIM): the textures' blocks %llu MB, images in them %llu MB (%llu MB free); "
+             "%zu blocks with images, %zu could go now (their textures %llu MB), held by a texture used lately or the GPU drew %zu "
+             "(%u used lately, %u drawn), by other images %u; so far %lld blocks emptied, %lld textures (%llu MB) evicted, %llu of "
+             "them made again (%llu within 3600 presents)", (unsigned long long)(block_bytes >> 20),
+             (unsigned long long)(alloc_bytes >> 20), (unsigned long long)(free_bytes >> 20), images.size(), ready.size(),
+             (unsigned long long)(ready_bytes >> 20), held_by_use.size(), used_lately, drawn, other, (long long)st_reclaim_blocks,
+             (long long)st_reclaim_textures, (unsigned long long)(st_reclaim_bytes >> 20),
+             (unsigned long long)st_reclaim_remade.load(), (unsigned long long)st_reclaim_remade_soon.load());
+    }
+    if (free_bytes < free_min) return;
+    if (ready.empty()) {
+        next_look = frame_no + 600;
+        return;
+    }
+    std::sort(ready.begin(), ready.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::unordered_set<const Texture*> gone;
+    uint64_t taken = 0;
+    for (const auto& [bytes, m] : ready) {
+        if (taken && taken + bytes > pass_max) break;
+        taken += bytes;
+        st_reclaim_blocks++;
+        for (Texture* tex : by[m].texs) {
+            st_reclaim_textures++, st_reclaim_bytes += tex->bytes + tex->pad;
+            watch_tex(tex, "evicted (its image block given back)");
+            if (tex->uploaded && !remade_skip_old()) {   // (made again, it is uploaded from memory: as the budget's eviction)
+                std::lock_guard lk(from_memory_mu);
+                if (evicted_from_memory.size() > 50000) evicted_from_memory.clear();   // (a bound)
+                evicted_from_memory[evicted_key(tex->gpu, tex->width, tex->height, tex->nvn_format)] = tex->guest_size;
+            }
+            {
+                std::lock_guard lk(reclaimed_mu);
+                if (reclaimed_at.size() > 50000) reclaimed_at.clear();   // (a bound)
+                reclaimed_at[evicted_key(tex->gpu, tex->width, tex->height, tex->nvn_format)] = frame_no;
+            }
+            if (remade_log_on()) {
+                std::lock_guard lk(evicted_mu);
+                remade.erase(tex);
+            }
+            tex->ci_key = 0;   // (not kept as a spare image: it would hold the block)
+            destroy_later(*tex);
+            forget_gpu(tex);
+            gone.insert(tex);
+        }
+    }
+    for (auto it = textures.begin(); it != textures.end();)
+        it = gone.count(it->second.get()) ? textures.erase(it) : std::next(it);
+}
+}  // namespace
+
+/// (longshot) A finalized texture the GPU drew whose storage the game has since written over (the CPU wrote three quarters of it or more
+/// since it was finalized): its image holds nothing that memory holds on the console, and a draw that sampled it would take the
+/// memory's contents over its texels (texture_touch). Only a texture of 32 KB or more: a small one shares its pages with what the game
+/// keeps beside it, and a write there says nothing of it. The eviction pass lets such a texture go whatever the budget says
+bool finalized_obsolete(const Texture& t) {
+    if (!t.released || !t.gpu_written || t.gpu >= (1ull << 40) || t.guest_size < (32ull << 10)) return false;
+    static thread_local Ranges written;
+    written.clear();
+    memory_written_runs(t.guest, t.guest_size, t.release_gen, written);
+    uint64_t sum = 0;
+    for (const auto& r : written) sum += r.second - r.first;
+    return sum * 4 >= t.guest_size * 3;
+}
 void texture_frame(uint64_t completed) {
     texpack_tick();   // (fork, after Triforce ecb4d5cc9: Evil HD's texture pack)
     ledger_frame();   // (RX_VK_LEDGER)
     upload_frame_report();
     if (bcc_cap() || bcd_on()) {   // (TICK-051: the BC cache's entries let go, and every 600 frames what it did)
         bcc_free_done(completed);
+        if (frame_no % 300 == 150) bcc_trim_idle();
         if (bcd_on() && frame_no % 15 == 0 && host && host->perf_info) {   // (TEXCACHE: the map now, for the maps' lists)
             char name[120] = "";
             int64_t movie[5] = {};
@@ -6606,6 +6995,7 @@ void texture_frame(uint64_t completed) {
     }
     pool_trim();
     if (frame_no > spare_frames()) spares_free(frame_no - spare_frames());   // (TICK-031: spare images kept that long)
+    if (block_reclaim_on() && frame_no % 60 == 0) block_reclaim(completed);   // (RX_VK_BLOCK_RECLAIM, above)
     // A budget: RX_VK_VRAM_MB of textures (default 4096), and less when the driver says the process is near what it
     // may have (other programs use the GPU too). The least recently used go first, down to 7/8 of it; nothing the
     // last 8 presents used, nothing recorded work may still read.
@@ -6695,6 +7085,20 @@ void texture_frame(uint64_t completed) {
         uint64_t commit_free = 0;
         const uint64_t reserve = commit_reserve();
         if (reserve && commit_headroom(&commit_free) && commit_free < reserve) {
+#ifdef _WIN32
+            const int64_t grow_now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            // (the busy flag first: while a try runs, its thread owns the rule's state; the flag is cleared after its last write)
+            if (commit_grow_on() && !commit_grow_busy.load() &&
+                commit_grow_rule::should_try(commit_grow_state, commit_free, reserve, grow_now) && !commit_grow_busy.exchange(true)) {
+                const uint64_t ask = commit_grow_rule::ask_bytes(commit_free, reserve);
+                commit_grow_rule::started(commit_grow_state, grow_now);
+                try {
+                    std::thread(commit_grow_try, ask).detach();
+                } catch (...) {
+                    commit_grow_busy.store(false);
+                }
+            }
+#endif
             const uint64_t over = reserve - commit_free;
             budget = std::min(budget, total_bytes > over ? total_bytes - over : 0);
             static uint64_t said_at;
@@ -6703,6 +7107,40 @@ void texture_frame(uint64_t completed) {
                 logf("vk: commit limit near: %llu MB of commit left (reserve %llu MB); the textures' budget down to %llu MB of "
                      "their %llu MB (RX_VK_COMMIT_RESERVE_MB)", (unsigned long long)(commit_free >> 20),
                      (unsigned long long)(reserve >> 20), (unsigned long long)(budget >> 20),
+                     (unsigned long long)(total_bytes >> 20));
+            }
+        }
+    }
+    // (LAP2, RX_VK_MEM_GUARD=1) and the PC's available physical RAM on an integrated GPU, whose memory it is: the commit limit above
+    // does not see it (16 GB of commit were left when the PC had 3 MB of RAM and AMD's driver stopped the process, 0xc0000409). Under
+    // 1536 MB the shortfall comes off the textures' budget (512 MB at least left), as Linux's pressure hold does below
+    if (ram_guard_blocks() && dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+        {   // (the heaps the GPU reaches, the device heaps' use counted with the system heaps': past their size less the headroom the
+            // textures give up the excess; the driver needs room of its own, vk_ram_guard.cpp)
+            uint64_t du = 0, db = 0, su = 0, sb = 0;
+            static const uint64_t head = getenv("RX_VK_MEM_GUARD_GTT_MB") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_MEM_GUARD_GTT_MB"))) << 20 : 1024ull << 20;
+            if (head && vram_usage_now(&du, &db) && system_heap_usage(&su, &sb) && sb && du + su + head > sb) {
+                const uint64_t over = du + su + head - sb;
+                budget = std::min(budget, std::max<uint64_t>(total_bytes > over ? total_bytes - over : 0, 256ull << 20));
+                static uint64_t said_at;
+                if (!said_at || frame_no - said_at >= 300) {
+                    said_at = frame_no;
+                    logf("vk: memory guard: the heaps the GPU reaches hold %llu MB of %llu MB (headroom %llu MB); the textures' budget down to %llu MB of their %llu MB",
+                         (unsigned long long)((du + su) >> 20), (unsigned long long)(sb >> 20), (unsigned long long)(head >> 20),
+                         (unsigned long long)(budget >> 20), (unsigned long long)(total_bytes >> 20));
+                }
+            }
+        }
+        const uint64_t avail = ram_avail_mb();
+        const uint64_t reserve = ram_guard_reserve_mb() ? 1536 : 0;
+        if (reserve && avail != UINT64_MAX && avail < reserve) {
+            const uint64_t over = (reserve - avail) << 20;
+            budget = std::min(budget, std::max<uint64_t>(total_bytes > over ? total_bytes - over : 0, 512ull << 20));
+            static uint64_t said_at;
+            if (!said_at || frame_no - said_at >= 300) {
+                said_at = frame_no;
+                logf("vk: RAM guard: %llu MB of RAM available (reserve %llu MB); the textures' budget down to %llu MB of their %llu MB",
+                     (unsigned long long)avail, (unsigned long long)reserve, (unsigned long long)(budget >> 20),
                      (unsigned long long)(total_bytes >> 20));
             }
         }
@@ -6776,7 +7214,9 @@ void texture_frame(uint64_t completed) {
         static const bool free_capped = getenv("RX_VK_BUDGET_FREE_CAPPED") != nullptr;   // (TICK-023's 512 MB cap)
         const uint64_t held = used - std::min(used, block_free) + (free_capped ? std::min<uint64_t>(block_free, 512ull << 20) : 0);
         const uint64_t rest = held > total_bytes ? held - total_bytes : 0;
-        budget = std::min(budget, std::max<uint64_t>(target > rest ? target - rest : 0, 1024ull << 20));
+        // (Longshot 8941d01b4, #2082) the 1 GB floor holds only within the allowance: past it the driver pages, and what stays is the
+        // working set (the `recent` floor below). vram_allowance.h floor_within
+        budget = std::min(budget, std::max<uint64_t>(target > rest ? target - rest : 0, vram_allowance::target_floor(used, allowed)));
     }
     // (TICK-023) an image VRAM refused since the last check (it went to system memory, read over PCIe): down to 7/8 of what
     // the textures hold now, the least recently used going before the next one is refused too
@@ -6815,6 +7255,12 @@ void texture_frame(uint64_t completed) {
         uint32_t samplers_made = 0, samplers_waiting = 0, samplers_limit = 0;   // (longshot #442: a count that grows without end shows)
         uint64_t samplers_retired = 0, samplers_destroyed = 0;
         sampler_counts(&samplers_made, &samplers_waiting, &samplers_retired, &samplers_destroyed, &samplers_limit);
+        {   // (LAP2) the memory guard's refusals so far
+            int64_t gp = 0, gd = 0, gb = 0;
+            if (ram_guard_counts(&gp, &gd, &gb))
+                logf("vk: memory guard: %lld descriptor pools refused, %lld draws left out for want of one, %lld memory blocks refused so far",
+                     (long long)gp, (long long)gd, (long long)gb);
+        }
         logf("vk: VRAM: %llu MB used of %llu MB allowed (%llu MB of it free in the blocks); textures %llu MB (budget %llu "
              "MB), %zu textures; samplers %u made (the device allows %u), %u retired waiting for the GPU, %llu retired and %llu destroyed "
              "so far", (unsigned long long)(used >> 20), (unsigned long long)(allowed >> 20),
@@ -6936,6 +7382,29 @@ void texture_frame(uint64_t completed) {
              "used in the last 8 presents %llu MB", (unsigned long long)(astc_b >> 20), (unsigned long long)(rt_b >> 20),
              baked_n, (unsigned long long)(baked_b >> 10), (unsigned long long)(other_b >> 20),
              (unsigned long long)(recent_b >> 20));
+        {   // (HeyListen, issue 124) the largest rendered images, and whether they follow the Render resolution: the same list at 100%
+            // and at 50% says which do (RX_VK_RENDER_RES=1 and 4 for a run). Sizes are the images' own, after any pool padding
+            std::vector<const Texture*> rts;
+            uint64_t rt_total = 0, rt_listed = 0;
+            for (auto& kv : textures)
+                if (kv.second->gpu_written) rts.push_back(kv.second.get()), rt_total += kv.second->bytes + kv.second->pad;
+            std::sort(rts.begin(), rts.end(), [](const Texture* a, const Texture* b) { return a->bytes > b->bytes; });
+            std::string row;
+            for (size_t i = 0; i < rts.size() && i < 16; i++) {
+                const Texture* t = rts[i];
+                char r[128];
+                snprintf(r, sizeof r, " %ux%ux%u%s vk %d %llu MB%s;", t->width, t->height, t->layers > 1 ? t->layers : t->depth,
+                         t->levels > 1 ? "+mips" : "", (int)t->format, (unsigned long long)((t->bytes + t->pad) >> 20),
+                         frame_no - t->last_frame >= 8 ? " idle" : "");
+                row += r, rt_listed += t->bytes + t->pad;
+            }
+            logf("vk: render targets (Render resolution %s, drawn at %d of 10000 twelfths of the output): %zu images, %llu MB; the largest "
+                 "%llu MB:%s", resolution_auto() ? "Auto" : "fixed", resolution_scale(), rts.size(),
+                 (unsigned long long)(rt_total >> 20), (unsigned long long)(rt_listed >> 20), row.c_str());
+            if (st_low_textures.load())
+                logf("vk: Texture resolution Low: %llu textures lost their top level(s), %llu MB less than kept whole",
+                     (unsigned long long)st_low_textures.load(), (unsigned long long)(st_low_saved.load() >> 20));
+        }
         for (size_t i = 0; i < big.size() && i < 8; i++)
             logf("vk:   %llu MB: %#llx %ux%ux%u x%u levels %u NVN %#x%s%s, last used %llu presents ago",
                  (unsigned long long)(big[i]->bytes >> 20), (unsigned long long)big[i]->gpu, big[i]->width, big[i]->height,
@@ -7060,7 +7529,7 @@ void texture_frame(uint64_t completed) {
         (uint64_t)(getenv("RX_VK_KEEP_FINALIZED_MB") ? std::max(0, atoi(getenv("RX_VK_KEEP_FINALIZED_MB"))) : 512) << 20;
     const auto keep_finalized = [&](const Texture* tex) {
         if (!keep_finalized_max || !tex->gpu_written || !tex->released || !tex->first_written ||
-            tex->first_written != tex->last_written || tex->bytes > (4ull << 20))
+            tex->first_written != tex->last_written || tex->bytes > (4ull << 20) || finalized_obsolete(*tex))
             return false;
         const auto g = gpu_owned.find(tex->gpu);   // (its storage's range still the one the GPU drew it in)
         if (g == gpu_owned.end() || g->second.first != tex->gpu + std::max<uint64_t>(tex->guest_size, 1)) return false;
@@ -7209,7 +7678,12 @@ void texture_frame(uint64_t completed) {
         static const bool keep_over_only = getenv("RX_VK_KEEP_RENDERED_OVER") != nullptr;
         const uint64_t keep_rendered = !sweep && flushable(*tex) ? (uint64_t)600 : keep_rendered::presents(known, used, allowed, keep_over_only);
         const bool overwritten = shifted || drawn_over(tex);   // (above; shifted includes TICK-027's overlapped_later)
-        if (finalized_kept && keep_finalized(tex)) {   // (above. Oldest first: beyond the cap the least recently used go)
+        // (longshot, 93bc8a7f) a finalized texture whose storage the game has written over since goes, whatever the budget says: what its
+        // image held is gone from that memory on the console too, and a draw that sampled it would take the memory's contents over its
+        // texels (texture_touch). Within the budget the pass is a sweep that lets go of nothing the GPU did not draw over, and these
+        // were never drawn over by a target: the game's own writes to the memory they stood in kept every one for good (Longshot 1443)
+        const bool obsolete = !overwritten && finalized_obsolete(*tex);
+        if (!obsolete && finalized_kept && keep_finalized(tex)) {   // (above. Oldest first: beyond the cap the least recently used go)
             if (finalized_kept <= keep_finalized_max) continue;
             finalized_kept -= tex->bytes;
             static int logged;
@@ -7219,7 +7693,7 @@ void texture_frame(uint64_t completed) {
                      tex->height, tex->nvn_format, (unsigned long long)(frame_no - last));
         }
         if (!overwritten && tex->gpu_written && !tex->released && !evict_rendered && frame_no - last < keep_rendered) continue;
-        if (sweep && !overwritten) continue;
+        if (sweep && !overwritten && !obsolete) continue;
         // (hookshot) nor a live texture the GPU drew whose texels cannot be written back into its memory (ASTC kept as BC3, sparse,
         // past the write-back's size, ...): its image is the only copy, and one made again over that storage is not uploaded (the
         // memory counts as the GPU's), so it showed whatever its new memory held: the rainbow/garbled textures that spread over play

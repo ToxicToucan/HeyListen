@@ -71,6 +71,11 @@ int main() {
         for (uint64_t s : fixed) { if (s >= 10) break; sent_max = std::max(sent_max, s); }
         CHECK(sent_max < 13);                  // while held, 13 reads "not sent yet": no fix is deferred for it
     }
+    // (FLASH1) the late fix's last resort: the order thread's only, and only once the GPU stood still for the limit; a slow GPU that
+    // is still moving (inline at 10 fps, or the order thread's) keeps waiting
+    CHECK(!late_fix_gives_up(false, 5000000000ll, 2000000000ll));
+    CHECK(!late_fix_gives_up(true, 1500000000ll, 2000000000ll));
+    CHECK(late_fix_gives_up(true, 2500000000ll, 2000000000ll));
     if (!fails) std::printf("PASS the rule\n");
     return fails;
 }
@@ -107,7 +112,7 @@ def main():
     rule = "timeline_order::signal_at(done_max, oldest_unfinished(), ot_held_present.load(std::memory_order_acquire))"
     for head in ("void finish_recording(uint64_t value) {", "void finish_recording_deferred(uint64_t value) {"):
         f = function(rp, head)
-        need(rule in f and "timeline_order::signal_moves(at, signaled)" in f, head + " does not signal below a held present")
+        need(rule in f and "timeline_order::signal_moves(at, std::max(signaled, tl_signal_sent.load(std::memory_order_acquire)))" in f, head + " does not signal below a held present")
         need("oldest - 1" not in f, head + " still has its own rule")
     m = function(rp, "void ot_main() {")
     p = m[m.index("if (got && j.kind == JOB_PRESENT) {"):]
@@ -116,14 +121,16 @@ def main():
     h = m[m.index("if (ot_present_run(held, force)) {"):]
     need(h.index("ot_held_present.store(0") < h.index("finish(held);"), "the held present's value is not cleared when it is recorded")
     dp = function(rp, "void do_present(const nvn_tex* t, const int crop[4]) {")
-    need("const bool rises = timeline_order::signal_moves(value, signaled);" in dp and "submit_recording(r, rises);" in dp,
+    need("const bool rises = timeline_order::signal_moves(value, std::max(signaled, tl_signal_sent.load(std::memory_order_acquire)))" in dp and "submit_recording(r, rises);" in dp,
          "a present may signal below the timeline's last signal")
     need("submit_recording(r);" not in dp, "a present signals its value whatever was sent")
     ns = function(rp, "void note_signal_sent(uint64_t v) {")
     need("the timeline went back" in ns, "a signal that goes back is not said")
     lf = function(rp, "bool late_fix_wait_unlocked() {")
-    need("std::chrono::seconds(2)" in lf and "memory_late_fix_apply(lv);" in lf and "not reached in 2 s" in lf,
-         "a late fix's wait has no last-resort bound")
+    need("timeline_order::late_fix_gives_up(order_thread_on()," in lf and "memory_late_fix_apply(lv);" in lf
+         and "no GPU progress in 2 s" in lf, "a late fix's wait has no last-resort bound")
+    need("if (done_now != done0) done0 = done_now, w0 = std::chrono::steady_clock::now();" in lf,
+         "a late fix's last resort counts wall time, not the GPU's progress (FLASH1: the laptop's inline replay)")
     need("uint64_t vk_timeline_held_present() { return ot_held_present.load(" in rp, "the held present is not told to the captures")
     tk = function(mem, "bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed) {")
     need("const bool behind_held = held && c->late_value >= held && c->late_value > vk_timeline_signal_sent();" in tk

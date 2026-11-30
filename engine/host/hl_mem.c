@@ -42,11 +42,14 @@
      HL_MEM_COLD_LOWMEM=<MB>  no trimming while the system's available RAM is under that (a quarter more to start again; default 0:
        never held, 3072 proposed). HL_MEM_ACCOUNT=<seconds>  the "hl mem: account:" lines (private commit and working set by owner)
      HL_MEM_COLD_FLAGS=<hex,...>  the pool flags (default 24,64)    HL_MEM_COLD_AGE=<seconds>  the pools' age (default 10)
+     HL_MEM_COLD_LOW_MB=<MB> (default 4096) / HL_MEM_COLD_HIGH_MB=<MB> (default 6144)  the whole pass only while the available RAM
+       is short: on under LOW, off again from HIGH (hl_mem_coldgate.h); LOW=0: whatever the free RAM, as before (STUT3)
    HL_FAULT_WATCH=<ms>: who takes the page faults, and on what memory (its comment, above hl_mem_init).
    Every 10 s two lines "hl mem: cold pages (pools): ..." and "(heaps): ..." give the counters (MB out now, taken out, came
    back and how often, the most that came back in 10 s). */
 #include "hos.h"
 #include "hl/c/hl_mem.h"
+#include "hl_mem_coldgate.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -465,9 +468,51 @@ static DWORD WINAPI account_main(void *arg) {
                         top[4].name, (unsigned long long)(top[4].ws / MB));
             }
         }
-        for (int k = 0; k < 6 && k < nalloc; k++)
-            hos_log("hl mem: account:   host allocation %#llx: %llu MB reserved, %llu MB committed", (unsigned long long)allocs[k].base,
-                    (unsigned long long)allocs[k].reserved / MB, (unsigned long long)allocs[k].committed / MB);
+        for (int k = 0; k < 6 && k < nalloc; k++) {
+            char tagname[48] = "no tag";
+            extern int hos_mem_tag_name(uint64_t addr, char *out, int n);
+            hos_mem_tag_name(allocs[k].base, tagname, sizeof tagname);
+            /* (FOOT2: how the allocation looks inside: its sub-regions by state, and where its resident pages are, in 8 slices of
+               its reserved size, sampled every 16th page) */
+            int nreg = 0, nres = 0;
+            uint64_t comm_bytes = 0, res_bytes = 0, slice_res[8] = {0};
+            char first[120] = "";
+            if (allocs[k].reserved >= (128ull << 20)) {
+                uint64_t q = allocs[k].base;
+                const uint64_t end = allocs[k].base + allocs[k].reserved;
+                MEMORY_BASIC_INFORMATION rb;
+                while (q < end && VirtualQuery((void *)(uintptr_t)q, &rb, sizeof rb)) {
+                    if (nreg < 4) {
+                        const size_t at = strlen(first);
+                        snprintf(first + at, sizeof first - at, " [+%llu MB %s %llu MB]", (unsigned long long)((q - allocs[k].base) / MB),
+                                 rb.State == MEM_COMMIT ? "commit" : rb.State == MEM_RESERVE ? "reserve" : "free", (unsigned long long)rb.RegionSize / MB);
+                    }
+                    nreg++;
+                    if (rb.State == MEM_COMMIT) comm_bytes += rb.RegionSize;
+                    q += rb.RegionSize;
+                }
+                typedef BOOL(WINAPI * AcctQueryWsEx)(HANDLE, PVOID, DWORD);
+                AcctQueryWsEx query_ex = (AcctQueryWsEx)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32QueryWorkingSetEx");
+                if (query_ex && allocs[k].reserved <= (4096ull << 20)) {
+                    const uint64_t pages = allocs[k].reserved >> 12, n = pages / 16;
+                    ULONG_PTR *w = (ULONG_PTR *)malloc((size_t)n * 2 * sizeof(ULONG_PTR));
+                    if (w) {
+                        for (uint64_t i = 0; i < n; i++) w[2 * i] = (ULONG_PTR)(allocs[k].base + (i << 16)), w[2 * i + 1] = 0;
+                        if (query_ex(GetCurrentProcess(), w, (DWORD)(n * 2 * sizeof(ULONG_PTR))))
+                            for (uint64_t i = 0; i < n; i++)
+                                if (w[2 * i + 1] & 1) slice_res[i * 8 / n] += 16 * 4096, res_bytes += 16 * 4096;
+                        free(w);
+                    }
+                }
+                (void)nres;
+            }
+            hos_log("hl mem: account:   host allocation %#llx: %llu MB reserved, %llu MB committed; tag: %s; %d regions%s; resident (sampled) %llu MB in 8 slices: "
+                    "%llu %llu %llu %llu %llu %llu %llu %llu",
+                    (unsigned long long)allocs[k].base, (unsigned long long)allocs[k].reserved / MB, (unsigned long long)allocs[k].committed / MB,
+                    tagname, nreg, first, (unsigned long long)res_bytes / MB, (unsigned long long)slice_res[0] / MB, (unsigned long long)slice_res[1] / MB,
+                    (unsigned long long)slice_res[2] / MB, (unsigned long long)slice_res[3] / MB, (unsigned long long)slice_res[4] / MB,
+                    (unsigned long long)slice_res[5] / MB, (unsigned long long)slice_res[6] / MB, (unsigned long long)slice_res[7] / MB);
+        }
     }
     return 0;
 }
@@ -475,6 +520,9 @@ static DWORD WINAPI account_main(void *arg) {
 static int pressure_on = 1;
 static uint64_t lowmem_mb = 3072;   /* (HL_MEM_COLD_LOWMEM=<MB>: available RAM under which nothing is taken out; 0: never held. Default 3072 since STALL1, 22 Nov: the PC 3050's hog run with it had 56 frames over 50 ms against 77 with the pages taken out as before) */
 static int lowmem_held;
+/* (STUT3, hl_mem_coldgate.h) the pass only while the PC is short of RAM: HL_MEM_COLD_LOW_MB / HL_MEM_COLD_HIGH_MB */
+static uint64_t gate_low_mb = HL_COLDGATE_LOW_DEFAULT_MB, gate_high_mb = HL_COLDGATE_HIGH_DEFAULT_MB;
+static int gate_on = 0, gate_told = 0;
 static int64_t lowmem_since, lowmem_ns, lowmem_passes;
 static int64_t pressure_until;
 static DWORD WINAPI cold_main(void *unused) {
@@ -486,6 +534,16 @@ static DWORD WINAPI cold_main(void *unused) {
     {
         const char *lm = getenv("HL_MEM_COLD_LOWMEM");
         if (lm && lm[0]) lowmem_mb = (uint64_t)atoll(lm);
+        /* (STUT3, HL_MEM_COLD_LOW_MB=<MB>, default 4096; HL_MEM_COLD_HIGH_MB=<MB>, default 6144) the pass, pools and heaps, runs only
+           while the PC is short of RAM: it starts when the available RAM falls under the LOW line and stops once it is back at the
+           HIGH line (never under LOW). HL_MEM_COLD_LOW_MB=0: whatever the free RAM, as before. On the PC 3050 (32 GB, 4.4 GB free at
+           the least in play) the pass took 5-6 GB of pool pages and ~3 GB of heap pages out in a warp tour and 4-5 GB came back;
+           with the pass off the frames over 100 ms fell by 31 percent in one series. A pool-only gate moved the churn to the heaps
+           (6 GB out, 2.2 GB back): so the whole pass */
+        const char *pl = getenv("HL_MEM_COLD_LOW_MB");
+        gate_low_mb = pl ? (uint64_t)strtoull(pl, NULL, 10) : 4096;
+        const char *ph = getenv("HL_MEM_COLD_HIGH_MB");
+        gate_high_mb = ph ? (uint64_t)strtoull(ph, NULL, 10) : 6144;
     }
     double worst_ms[2] = {0, 0};
     int64_t next_report = hos_now_ns() + 10000000000LL;
@@ -535,6 +593,32 @@ static DWORD WINAPI cold_main(void *unused) {
                 }
                 if (lowmem_held) continue;
             }
+        }
+        {   /* (STUT3) the whole pass only while the PC is short of RAM (hl_mem_coldgate.h), its state logged at each change */
+            MEMORYSTATUSEX gm;
+            memset(&gm, 0, sizeof gm);
+            gm.dwLength = sizeof gm;
+            if (GlobalMemoryStatusEx(&gm)) {
+                const uint64_t avail_mb = gm.ullAvailPhys >> 20;
+                const int was = gate_on;
+                gate_on = hl_coldgate_next(gate_on, avail_mb, gate_low_mb, gate_high_mb);
+                if (gate_on != was || !gate_told) {
+                    gate_told = 1;
+                    if (!gate_low_mb)
+                        hos_log("hl mem: cold pages: on whatever the free RAM (HL_MEM_COLD_LOW_MB=0)");
+                    else if (gate_on)
+                        hos_log("hl mem: cold pages: on, %llu MB of RAM available (under %llu MB, HL_MEM_COLD_LOW_MB; off again from %llu MB)",
+                                (unsigned long long)avail_mb, (unsigned long long)gate_low_mb,
+                                (unsigned long long)hl_coldgate_high(gate_low_mb, gate_high_mb));
+                    else
+                        hos_log("hl mem: cold pages: off, %llu MB of RAM available (pages are taken out only under %llu MB, HL_MEM_COLD_LOW_MB; "
+                                "off from %llu MB, HL_MEM_COLD_HIGH_MB; 0: always)", (unsigned long long)avail_mb,
+                                (unsigned long long)gate_low_mb, (unsigned long long)hl_coldgate_high(gate_low_mb, gate_high_mb));
+                }
+            } else {
+                gate_on = 1;   /* (no answer: the pass as before) */
+            }
+            if (!gate_on) continue;   /* (RAM to spare: nothing is taken out, pools or heaps) */
         }
         const int64_t t0 = hos_now_ns();
         const int64_t unlocks0 = cold_unlocks, queries0 = cold_queries;
@@ -799,8 +883,63 @@ static DWORD WINAPI fault_main(void *arg) {
     return 0;
 }
 
+/* ---- HL_MEM_TRIM_ARENAS=<seconds> (FOOT2, 23 Nov 2026; off by default): the graphics driver's big private arenas leave the working set.
+   nvoglv64 keeps, from the start-up precompile on, 6 GB of private memory in five allocations (2 GB and four of 1 GB: the cache file's
+   data it was given, 2.1 GB, and the 8,569 pipelines it built from it), written whole in the first 40 s and not read again by anyone
+   (the GPU runs from VRAM). Left alone they sit in the working set until Windows trims them under pressure (5.8 GB resident at 41 s,
+   1.1 GB at 565 s in the 12-minute tour), taking the RAM other pages needed meanwhile. Every <seconds> a pass looks at the private
+   allocations outside the guest window of 512 MB or more (reserved) that nobody tagged, and takes their committed pages out of the
+   working set with VirtualUnlock on a range that is not locked (as the cold pass does); they stay committed and keep their bytes, and
+   a later touch is a soft fault (a hard one if Windows needed the RAM). */
+static DWORD WINAPI arenas_main(void *arg) {
+    const int secs = (int)(intptr_t)arg;
+    const uint64_t g0 = (uint64_t)(uintptr_t)GP(0);
+    for (;;) {
+        Sleep((DWORD)secs * 1000);
+        MEMORY_BASIC_INFORMATION mbi;
+        struct { uint64_t base, reserved; } cur = {0, 0};
+        static uint64_t starts[64], sizes[64];
+        int n = 0;
+        uint64_t at = 0, trimmed = 0;
+        /* (pass 1: the allocations of 512 MB and more; pass 2 trims their committed runs) */
+        while (VirtualQuery((void *)(uintptr_t)at, &mbi, sizeof mbi)) {
+            const uint64_t lo = (uint64_t)(uintptr_t)mbi.BaseAddress, sz = mbi.RegionSize, ab = (uint64_t)(uintptr_t)mbi.AllocationBase;
+            if (mbi.State != MEM_FREE && mbi.Type == MEM_PRIVATE && !(lo >= g0 && lo < g0 + HOS_GUEST_SPACE)) {
+                if (cur.base != ab) {
+                    if (cur.base && cur.reserved >= (512ULL << 20) && n < 64) starts[n] = cur.base, sizes[n] = cur.reserved, n++;
+                    cur.base = ab, cur.reserved = 0;
+                }
+                cur.reserved += sz;
+            }
+            at = lo + sz;
+            if (at >= 0x7FFFFFFE0000ULL) break;
+        }
+        if (cur.base && cur.reserved >= (512ULL << 20) && n < 64) starts[n] = cur.base, sizes[n] = cur.reserved, n++;
+        for (int k = 0; k < n; k++) {
+            char nm[48];
+            if (hos_mem_tag_name(starts[k], nm, sizeof nm)) continue;   /* (ours: the table's own owner decides) */
+            uint64_t a = starts[k];
+            while (a < starts[k] + sizes[k] && VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi)) {
+                const uint64_t lo = (uint64_t)(uintptr_t)mbi.BaseAddress, sz = mbi.RegionSize;
+                if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_READWRITE))
+                    for (uint64_t o = 0; o < sz; o += (16ULL << 20)) {
+                        const uint64_t len = sz - o < (16ULL << 20) ? sz - o : (16ULL << 20);
+                        VirtualUnlock((void *)(uintptr_t)(lo + o), (SIZE_T)len);
+                        trimmed += len;
+                    }
+                a = lo + sz;
+            }
+        }
+        hos_log("hl mem: arenas: %d private allocations of 512 MB and more looked at, %llu MB of committed pages taken out of the working set", n,
+                (unsigned long long)(trimmed >> 20));
+    }
+    return 0;
+}
+
 void hl_mem_init(void) {
     {
+        const char *ta = getenv("HL_MEM_TRIM_ARENAS");
+        if (ta && atoi(ta) > 0) CloseHandle(CreateThread(NULL, 0, arenas_main, (void *)(intptr_t)atoi(ta), 0, NULL));
         const char *ac = getenv("HL_MEM_ACCOUNT");
         if (ac && atoi(ac) > 0) CloseHandle(CreateThread(NULL, 0, account_main, (void *)(intptr_t)atoi(ac), 0, NULL));
     }

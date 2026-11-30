@@ -1,6 +1,6 @@
-"""(fork) First person's near plane (OoT 1.1.1): the gameplay camera's near distance, lowered while first person is on.
+"""First person's near plane (OoT 1.1.1): the gameplay camera's near distance, lowered while first person is on.
 
-The camera update (the projection's build, beside nx2/oot_fov.py's site) loads the near distance from the camera at +0x134
+The camera update (the projection's build) loads the near distance from the camera at +0x134
 into s0 and stores it to sead's perspective projection (+0x98). The hook after that load (host/hos_main.c hos_oot_near)
 changes s0 only, never the camera's own field, so the next update starts from the game's value again.
 """

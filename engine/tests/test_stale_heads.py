@@ -5,6 +5,7 @@
 without the trace (host/hl_trace.c), the host table answers bare_head_live (host/rx_backend.c, MKWVK_API_VERSION 23), and the
 back end asks it for a bare written entry before binding and binds nothing when it is stale (gpu/vk/vk_draw.cpp)."""
 import argparse
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -19,9 +20,11 @@ def main():
     args = parser.parse_args()
     fails = []
     api = (ROOT / "gpu/vk/vk_api.h").read_text(encoding="utf-8")
-    if "int (*bare_head_live)(uint64_t guest);\n} MkwVkHost;" not in api or "#define MKWVK_API_VERSION 19" not in api:   # (fork: version 19, upstream versions 20 to 22 not taken)
-        fails.append("vk_api.h: bare_head_live is the host table's last member, version 19 (fork)")
-    if "hos_profile_threads, hos_bare_head_live,\n};" not in (ROOT / "host/rx_backend.c").read_text(encoding="utf-8"):   # (fork: no out_* members)
+    version = re.search(r"#define MKWVK_API_VERSION (\d+)", api)
+    if "    int (*bare_head_live)(uint64_t guest);\n" not in api or not version or int(version.group(1)) < 23 or \
+            api.index("void (*out_select)(") > api.index("int (*bare_head_live)("):
+        fails.append("vk_api.h: bare_head_live after out_select, version 23 or later")
+    if "hos_out_select, hos_bare_head_live," not in (ROOT / "host/rx_backend.c").read_text(encoding="utf-8"):
         fails.append("rx_backend.c: the host table answers bare_head_live")
     trace = (ROOT / "host/hl_trace.c").read_text(encoding="utf-8")
     alloc = trace[trace.index("static int alloc_gate("):]

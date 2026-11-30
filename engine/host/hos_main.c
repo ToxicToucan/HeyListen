@@ -10,10 +10,12 @@
    Usage: <game>.exe [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--fullscreen] [--prepare-shaders]
    Environment: HOS_TRACE=1 (log HLE calls), HOS_MEMORY_MB (memory the game is told it has),
                 HOS_NVN_CONTINUE=1 (go on past nvnBootstrapLoader). */
+#include "hos_v043.h"
 #include "hos.h"
 #include "hos_paths.h"
 #include "ws_floor.h"        /* (the game's memory kept in RAM: HOS_WS_FLOOR_MB) */
 #include "hos_run_logs.h"
+#include "hl_guest.h"           /* (the call bridge: fp_guest_call is its first user) */
 #include "../gpu/vk/vk_api.h"
 #include "../gpu/vk/oot_cheat_items.h"
 #include "../gpu/vk/vk_opt_ids.h"   /* (fork: HL_OPT_FIRST_PERSON; HL_OPT_RESTART, the quick load) */
@@ -61,6 +63,7 @@ const char *hos_lift_key(void) { return HOOKSHOT_LIFT_KEY; } /* (the crash recor
    through MkwVkHost perf_info) and the crash report's "where in the game": "" while no save is loaded */
 static SRWLOCK map_lock = SRWLOCK_INIT;
 static char map_now[100];
+static int64_t map_changed_ns;   /* (hos_now_ns when the "map:" line last changed; 0 never) */
 void hos_movie_stats(int64_t out[5]);   /* nn_video.c */
 const char *hos_perf_info(char *map, int cap, int64_t movie[5]) {
     AcquireSRWLockShared(&map_lock);
@@ -294,12 +297,55 @@ void hos_update_check(void);   /* (host/hos_update.c) */
 #ifndef _WIN32
 /* (linux) Saves live in $XDG_DATA_HOME/heylisten (~/.local/share/heylisten), so a rebuilt game folder still finds them.
    A user/ folder beside the executable from before is moved there the first time, entry by entry. Anything that
-   cannot be moved keeps the old place. --user still wins. */
+   cannot be moved keeps the old place. --user still wins.
+   A symbolic link in it, to saves the player keeps elsewhere (a synced folder, another drive), is made again in the
+   new place, to the same folder, and never entered. It was moved as it stood, and one written from where it stood
+   ("../../saves") then named nothing; from another drive it was copied as the folder it names and delete_tree emptied
+   that folder, which is not Hookshot's: the next start found the link still here, kept the old place, and showed no
+   saves. A user/ that is a link itself is the player's choice of place, and is used as it is. */
 static int is_dir(const char *p) {
     const DWORD a = GetFileAttributesA(p);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
+static int is_link(const char *p) {
+    struct stat st;
+    return lstat(p, &st) == 0 && S_ISLNK(st.st_mode);
+}
+static const char *move_old, *move_new;   /* (the user folder on the move, as realpath names it, and the new place) */
+static int copy_link(const char *from, const char *to) {   /* (to what it names, in full; one that names nothing: as written) */
+    char target[MAX_PATH], there[MAX_PATH];
+    const size_t old = move_old ? strlen(move_old) : 0;
+    if (!realpath(from, target)) {
+        const ssize_t n = readlink(from, target, sizeof target - 1);
+        if (n < 0) return 0;
+        target[n] = 0;
+    } else if (old && !strncmp(target, move_old, old) && target[old] == SEP) {   /* (to an entry that moves too: where it will be) */
+        snprintf(there, sizeof there, "%s%s", move_new, target + old);
+        snprintf(target, sizeof target, "%s", there);
+    }
+    return symlink(target, to) == 0;
+}
+static int has_link(const char *p) {
+    if (is_link(p)) return 1;
+    if (!is_dir(p)) return 0;
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof pattern, "%s" SEP_S "*", p);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    int found = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            char a[MAX_PATH];
+            snprintf(a, sizeof a, "%s" SEP_S "%s", p, fd.cFileName);
+            found = has_link(a);
+        } while (!found && FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    return found;
+}
 static int copy_tree(const char *from, const char *to) {
+    if (is_link(from)) return copy_link(from, to);
     if (!is_dir(from)) {
         return hos_atomic_copy_file(from, to);   /* (each file whole under its name, or not there) */
     }
@@ -322,7 +368,7 @@ static int copy_tree(const char *from, const char *to) {
     return ok;
 }
 static void delete_tree(const char *p) {
-    if (!is_dir(p)) {
+    if (!is_dir(p) || is_link(p)) {   /* (a link goes; what it names stays) */
         DeleteFileA(p);
         return;
     }
@@ -344,6 +390,7 @@ static void delete_tree(const char *p) {
 static const char *saves_dir(const char *beside) {
     static char dir[MAX_PATH];
     const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+    if (is_link(beside)) return beside;
     if (xdg && xdg[0] == '/') snprintf(dir, sizeof dir, "%s", xdg);
     else if (home && home[0] == '/') {
         snprintf(dir, sizeof dir, "%s/.local", home);
@@ -356,21 +403,50 @@ static const char *saves_dir(const char *beside) {
     if (GetFileAttributesA(dir) == INVALID_FILE_ATTRIBUTES) return beside;
     char pattern[MAX_PATH];
     snprintf(pattern, sizeof pattern, "%s" SEP_S "*", beside);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return dir;
     int moved = 0, kept = 0;
-    do {
-        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+    char real[MAX_PATH];
+    move_old = realpath(beside, real), move_new = dir;
+    /* (looked at first, then moved: with an entry the new place has already, the old place is kept, and it keeps them all.
+       The others used to go all the same, and the game then ran here without them. So does one that cannot go, a copy that
+       fails (a full disk): the entries that went before it come back, and a copied one's old place goes only once all are
+       there. They used to stay in the new place, and the next start found them there and kept the old place without them) */
+    struct { char *name; int copied; } *went = NULL;
+    size_t n_went = 0;
+    for (int move = 0; move < 2 && !kept; move++) {
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pattern, &fd);
+        if (h == INVALID_HANDLE_VALUE) return dir;
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..") || (move && kept)) continue;
+            char from[MAX_PATH], to[MAX_PATH];
+            snprintf(from, sizeof from, "%s" SEP_S "%s", beside, fd.cFileName);
+            snprintf(to, sizeof to, "%s" SEP_S "%s", dir, fd.cFileName);
+            if (!move) {
+                kept += GetFileAttributesA(to) != INVALID_FILE_ATTRIBUTES;
+                continue;
+            }
+            void *more = realloc(went, (n_went + 1) * sizeof *went);
+            char *name = more ? strdup(fd.cFileName) : NULL;
+            if (more) went = more;
+            if (!name) kept++;
+            else if (!has_link(from) && MoveFileExA(from, to, 0)) went[n_went].name = name, went[n_went++].copied = 0;
+            else if (copy_tree(from, to)) went[n_went].name = name, went[n_went++].copied = 1;
+            else delete_tree(to), free(name), kept++;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    for (size_t i = 0; i < n_went; i++) {
         char from[MAX_PATH], to[MAX_PATH];
-        snprintf(from, sizeof from, "%s" SEP_S "%s", beside, fd.cFileName);
-        snprintf(to, sizeof to, "%s" SEP_S "%s", dir, fd.cFileName);
-        if (GetFileAttributesA(to) != INVALID_FILE_ATTRIBUTES) kept++;
-        else if (MoveFileExA(from, to, 0)) moved++;
-        else if (copy_tree(from, to)) delete_tree(from), moved++;
-        else delete_tree(to), kept++;
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+        snprintf(from, sizeof from, "%s" SEP_S "%s", beside, went[i].name);
+        snprintf(to, sizeof to, "%s" SEP_S "%s", dir, went[i].name);
+        if (!kept) {
+            moved++;
+            if (went[i].copied) delete_tree(from);
+        } else if (went[i].copied) delete_tree(to);
+        else if (!MoveFileExA(to, from, 0)) hos_log("saves: %s could not come back to %s", to, from);
+        free(went[i].name);
+    }
+    free(went);
     if (kept) {
         hos_log("saves: %d of %s's entries could not go to %s: the saves stay in %s", kept, beside, dir, beside);
         return beside;
@@ -482,7 +558,7 @@ __attribute__((constructor)) static void heylisten_env_defaults(void) {
 }
 
 /* (what hookshot_env.txt did, kept as text: the file is read before the log is open, so the lines are logged once it is: hos_env_notes_log) */
-static char env_notes[4096];
+static char env_notes[16384];
 static size_t env_notes_n;
 static void env_note(const char *fmt, ...) {
     va_list ap;
@@ -573,6 +649,29 @@ static void nv_cache_env(void) {
     env_note("env: the NVIDIA driver's shader cache is %s (HL_NV_CACHE_DIR; 4 GB, no cleanup)", dir);
 }
 
+/* (RADEON1, the diagnostic build; host/hos_v043.h) RX_VK_V043=1 / RX_VK_V043_GROUPS=<groups> in hookshot_env.txt or the environment:
+   the old value of every switch that changed since v0.4.3, unless the switch is set already. Each one set is logged. After
+   load_hookshot_env, before order_thread_default (it reads RX_VK_ORDER_THREAD). */
+static int v043_is_set(const char *name) { return getenv(name) != NULL; }
+static void v043_defaults(void) {
+    const HosV043Entry *plan[HOS_V043_N];
+    const char *all = getenv("RX_VK_V043"), *groups = getenv("RX_VK_V043_GROUPS");
+    const size_t n = hos_v043_plan(all, groups, v043_is_set, plan, HOS_V043_N);
+    if (!hos_v043_flag(all) && !(groups && *groups)) return;
+    env_note("diag: RX_VK_V043=%s RX_VK_V043_GROUPS=%s: the old (v0.4.3) behaviours of the groups asked for, %zu switches set by it; crash report on (the markers are not turned on: RX_VK_CHECKPOINTS)",
+             all ? all : "-", groups ? groups : "-", n);
+    for (size_t i = 0; i < n; i++) {
+        char kv[96];
+        snprintf(kv, sizeof kv, "%s=%s", plan[i]->name, plan[i]->value);
+#ifdef _WIN32
+        _putenv(kv);
+#else
+        setenv(plan[i]->name, plan[i]->value, 0);
+#endif
+        env_note("diag: V043 group %s sets %s", plan[i]->group, kv);
+    }
+}
+
 static void load_hookshot_env(void) {
     char path[MAX_PATH + 32];
     const char *other = getenv("HOS_ENV_FILE");
@@ -628,6 +727,7 @@ uint64_t hos_reserved_cpus(void);   /* hos_thread.c */
 #define FORK_ORDER_THREAD_OFF 1
 static void order_thread_default(void) {
     if (FORK_ORDER_THREAD_OFF) return;   /* (fork: off unless RX_VK_ORDER_THREAD=1, which the readers take as it is) */
+    if (getenv("HL_ORDER_THREAD_AUTO") && atoi(getenv("HL_ORDER_THREAD_AUTO")) == 0) return;
     if (getenv("RX_VK_ORDER_THREAD") || !hos_reserved_cpus()) return;
 #ifdef _WIN32
     _putenv("RX_VK_ORDER_THREAD=1");
@@ -813,6 +913,7 @@ static void oot_inventory_refresh(Ctx *c, int64_t now) {
                      oot_gamedata_bool(c, 0xcea220d3u, &child) ? (child ? "child" : "adult") : "age not known");
             if (strcmp(line, logged)) {
                 hos_log("map: %s", line), snprintf(logged, sizeof logged, "%s", line);
+                __atomic_store_n(&map_changed_ns, hos_now_ns(), __ATOMIC_RELAXED);   /* (the crash report: hos_crash_times) */
                 AcquireSRWLockExclusive(&map_lock);
                 snprintf(map_now, sizeof map_now, "%s", line);
                 ReleaseSRWLockExclusive(&map_lock);
@@ -1287,9 +1388,23 @@ static _Thread_local uint64_t flight_pose_actor;
 static _Thread_local float flight_transform_yaw;
 static int64_t flight_player_seen;
 static int64_t play_began;   /* (the first time the player ran, hos_now_ns clock; 0 before) */
+/* (OLD1, the crash report: host/mkw_glue.c "CRASH: play:") seconds since play began and since the map last changed, -1 for
+   never; the map's name as the "map:" line gives it. Read on the crash path: two atomic loads and a copy, no lock (a crash
+   inside the map lock must not wait for it; the copy may be torn at worst) */
+void hos_crash_times(double *since_play, double *since_map, char *map, size_t cap) {
+    const int64_t now = hos_now_ns(), p = __atomic_load_n(&play_began, __ATOMIC_RELAXED),
+                  m = __atomic_load_n(&map_changed_ns, __ATOMIC_RELAXED);
+    *since_play = p ? (double)(now - p) / 1e9 : -1;
+    *since_map = m ? (double)(now - m) / 1e9 : -1;
+    if (cap) {
+        size_t i = 0;
+        for (; i + 1 < cap && i < sizeof map_now && map_now[i]; i++) map[i] = map_now[i];
+        map[i] = 0;
+    }
+}
 static int64_t process_start_ns;   /* (hos_now_ns when main began) */
 
-/* (fork) First person, the Debug tab's First person row (HL_OPT_FIRST_PERSON). The player's update keeps Link's place, facing
+/* First person, the Gameplay page's First person row (HL_OPT_FIRST_PERSON). The player's update keeps Link's place, facing
    and eye height for the view (oot_build_free_view, which puts the eye there) and hides his head while it is on.
 
    The head is hidden the way the game's own AI node OneshotModelSetMaterialVisible does it (its execute at main+0x29637f0):
@@ -1297,31 +1412,32 @@ static int64_t process_start_ns;   /* (hos_now_ns when main began) */
    0x84cd9d58, returns component+24); the holder's +40 is an array of model slots, each slot's first word a model. On a model,
    vtable +208 (model, &name) is a material's index (negative: none) and vtable +456 (model, index, visible) shows or hides it.
    The head is the face, eyes, eyebrows, eyelashes, teeth and front hair of the body model (Player_Child / Player_Adult) and the
-   hair model (Armor_*_Default_Head, Mt_Hair); the hat is the tunic's material and stays. From the OoT recomp's menu branch
-   (30f2914, a98f8e9: one run, the face and hair gone, 22 materials). */
+   hair model (Armor_*_Default_Head, Mt_Hair); the hat is the tunic's material and stays (22 materials on the child, logged
+   at the first hide). */
 static volatile float fp_link[3], fp_link_yaw, fp_eye_height = 1.15f;
 static volatile int fp_link_known;
-static volatile int fp_head_scaled;   /* (the head bone is at scale 0 now: the eye can sit at his eyes) */
 static volatile int fp_head_ready;   /* (the head hidden in this stretch of first person: the view waits for it) */
+static volatile int fp_head_scaled;   /* (the head bone is at scale 0 now: the eye can sit at his eyes) */
 
 static const char *const kHeadMaterials[] = {"Mt_Face", "Mt_Face_Eyelid", "Mt_Face_SoftEdge", "Mt_Eye_Inner", "Mt_Eye_Outer",
     "Mt_Eyebrow", "Mt_Eyelashes", "Mt_Eyelashes_01", "Mt_Eyelashes_02", "Mt_Eyelashes_03", "Mt_Eyeshadow", "Mt_EyeShadow_test",
     "Mt_Teeth", "Mt_Hairs", "Mt_Hair"};
 
 static int fp_in_main(uint64_t a) { return a >= 0x80020000ULL && a < 0x85020000ULL; }
+extern uint64_t hos_heap_size;
+/* A guest range that may be read: 8-byte aligned, all n bytes inside the heap or inside main (a guest address elsewhere, or
+   one the end of a range cuts, is not mapped: a read there is a host fault). Every pointer followed while an object is only
+   a guess goes through this first */
+static int fp_rd(uint64_t a, uint64_t n) {
+    if (a & 7) return 0;
+    if (a >= HOS_HEAP_BASE) return a < HOS_HEAP_BASE + hos_heap_size && n <= HOS_HEAP_BASE + hos_heap_size - a;
+    return a >= 0x80020000ULL && a < 0x85020000ULL && n <= 0x85020000ULL - a;
+}
 
 /* a guest call with the stack at sp and up to three arguments: x0 after it, in *ret; 0 when the function is not known */
 static int fp_guest_call(Ctx *c, uint64_t fn, uint64_t sp, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *ret) {
-    if (!fp_in_main(fn)) return 0;
-    A64Fn f = a64_lookup(fn);
-    if (!f) return 0;
-    const Ctx saved = *c;
-    c->x[31] = sp;
-    c->x[0] = a0, c->x[1] = a1, c->x[2] = a2;
-    f(c);
-    if (ret) *ret = c->x[0];
-    *c = saved;
-    return 1;
+    const uint64_t args[3] = {a0, a1, a2};
+    return hl_game_call(c, fn, sp, args, 3, ret);   /* (the call bridge, host/hl_guest.h) */
 }
 
 /* Shows or hides the named materials on each of an actor's models; how many were set (visible < 0: only looked up, how many
@@ -1335,22 +1451,24 @@ static int fp_set_materials(Ctx *c, uint64_t components, const char *const *name
 /* (only_with: only the models that have a material of that name; NULL every model) */
 static int fp_set_materials_on(Ctx *c, uint64_t components, const char *const *names, unsigned count, int visible, int log,
                                const char *what, const char *only_with) {
+    if (!fp_rd(components + 8, 8)) return 0;
     const uint64_t comp = recomp_load64(c, components + 8);
-    if (!comp || !fp_in_main(recomp_load64(c, comp))) return 0;
+    if (!comp || !fp_rd(comp, 32) || !fp_in_main(recomp_load64(c, comp))) return 0;
+    if (!fp_rd(recomp_load64(c, comp) + 248, 8)) return 0;
     const uint64_t getter = recomp_load64(c, recomp_load64(c, comp) + 248);
     const uint64_t scratch = (c->x[31] - 256) & ~15ULL;   /* (below the guest stack: the name's pointer, then the name) */
     uint64_t holder = 0;
     if (getter == recomp_load64(c, 0x84cd9d58ULL)) holder = recomp_load64(c, comp + 24);
     else if (!fp_guest_call(c, getter, scratch - 16, comp, 0, 0, &holder)) return 0;
-    const uint64_t slots = holder ? recomp_load64(c, holder + 40) : 0;
-    if (!slots) return 0;
+    const uint64_t slots = holder && fp_rd(holder + 40, 8) ? recomp_load64(c, holder + 40) : 0;
+    if (!slots || !fp_rd(slots, 16 * 8)) return 0;   /* (a holder or a slot list that is not in the heap: not a model list) */
     int set = 0;
     for (int i = 0; i < 16; i++) {
         const uint64_t slot = recomp_load64(c, slots + i * 8);
-        const uint64_t model = slot ? recomp_load64(c, slot) : 0;
-        if (!model) break;
+        const uint64_t model = slot && fp_rd(slot, 8) ? recomp_load64(c, slot) : 0;
+        if (!model || !fp_rd(model, 8)) break;
         const uint64_t vt = recomp_load64(c, model);
-        if (!fp_in_main(vt)) break;
+        if (!fp_in_main(vt) || !fp_rd(vt + 208, 8) || !fp_rd(vt + 456, 8)) break;
         if (only_with) {   /* (the model counts only if it has that material) */
             const size_t len = strlen(only_with);
             for (size_t k = 0; k <= len; k++) recomp_store8_sp(c, scratch + 16 + k, (uint8_t)only_with[k]);
@@ -1386,32 +1504,30 @@ static int fp_set_head_visible(Ctx *c, uint64_t components, int visible, int log
                             "head");
 }
 
-/* (fork) Navi kept out of the eye: she hovers by Link's head, so in first person her glowing body and wings filled the
-   view (and the one-frame flash test took her coming and going for flashes, dev-fp3). Her actor is the singleton the
-   game's AI query QueryNaviGetWaitPos (main+0x2a74700) reads her wait position through (main+0x4c7e178). While first person is on, her materials Mt_Body and Mt_Wings (Npc_Navi's two) are hidden while she is
-   within 1 m of the eye and shown again beyond it; turned off, she is shown. Her light (the scene's point light) stays. */
 static const char *const kNaviMaterials[] = {"Mt_Body", "Mt_Body_AlphaMask", "Mt_Wings"};
-/* Navi: an actor of Link's own class (the same vtable), standing at his place, whose models carry her wings (navi-find-2's
-   search found it from Link's pointers; navi-find-3: Link's own two models have no Mt_Wings). She is found by fp_navi_search
-   below, then her materials (Mt_Body, Mt_Body_AlphaMask, Mt_Wings) are hidden only on that actor's models that have a
-   material named Mt_Wings, whenever first person is on (her own place is not known), and shown when it is off. */
-/* Her actor: found by its model. The actor movement update only runs for Link (navi-find-1: no other actor passed it), so
-   she is looked for from Link: the 8-byte words of his actor (0x2000 bytes) and of his components (0x400), and one step
-   further from each object found there, are taken as pointers. An object counts only if it is in the heap, starts with a
-   vtable in main, has components (+624) whose model component (+8) is of the class Link's is (the same getter at its
-   vtable +248: no other code is called on a guess), and stands within 5 m of Link (+796); then its models are asked,
-   look-up only, for a material named Mt_Wings (Npc_Navi's). The first such object is hers. Looked for a few times while
-   first person is on, each candidate logged. */
+/* Navi, kept out of the eye: she hovers by Link's head, so in first person her glowing body and wings filled the view. Here
+   she is a second actor of Link's own class (the same vtable), beside him, whose models carry her wings (Link's own models
+   have no Mt_Wings). The movement update runs for Link only, so she is looked for from him (fp_navi_search): the 8-byte
+   words of his actor (0x2000 bytes) and components (0x400), and one step further from each object found there, are taken
+   as pointers. An object counts only if it is in the heap, starts with a vtable in main, has components (+624) whose model
+   component (+8) is of the class Link's is (the same getter at its vtable +248: no other code is called on a guess), and
+   stands within 5 m of Link (+796); then its models are asked, look-up only, for a material named Mt_Wings. The first
+   such object is hers. While first person is on, her materials (Mt_Body, Mt_Body_AlphaMask, Mt_Wings) are hidden on that
+   actor's models that have Mt_Wings, and nowhere else; her place is not known, so she is hidden all the time in first
+   person, not only near the eye, and shown again when it is off. Her light (a small glow) stays. */
 static const char *const kNaviWings[] = {"Mt_Wings"};
 static volatile uint64_t fp_navi_vt, fp_navi_found;
-extern uint64_t hos_heap_size;
 static int fp_heap_ptr(uint64_t a) { return !(a & 7) && a >= HOS_HEAP_BASE && a + 0x1000 < HOS_HEAP_BASE + hos_heap_size; }
-static int fp_navi_try(Ctx *c, uint64_t obj, uint64_t link, uint64_t getter, int *logged) {
+/* (one search's account: the objects that reached a model look-up, at most kNaviLookups of them, each once) */
+enum { kNaviLookups = 48 };
+typedef struct { int logged, lookups; uint64_t done[kNaviLookups]; } FpNaviScan;
+static int fp_navi_try(Ctx *c, uint64_t obj, uint64_t link, uint64_t getter, FpNaviScan *scan) {
     if (obj == link || !fp_heap_ptr(obj) || !fp_in_main(recomp_load64(c, obj))) return 0;   /* (Link himself: not her) */
     const uint64_t comps = recomp_load64(c, obj + 624);
     if (!fp_heap_ptr(comps)) return 0;
     const uint64_t comp = recomp_load64(c, comps + 8);
-    if (!fp_heap_ptr(comp) || !fp_in_main(recomp_load64(c, comp)) || recomp_load64(c, recomp_load64(c, comp) + 248) != getter)
+    if (!fp_heap_ptr(comp) || !fp_in_main(recomp_load64(c, comp)) || !fp_rd(recomp_load64(c, comp) + 248, 8) ||
+        recomp_load64(c, recomp_load64(c, comp) + 248) != getter)
         return 0;
     float l2 = 0;
     for (unsigned i = 0; i < 3; i++) {
@@ -1419,9 +1535,13 @@ static int fp_navi_try(Ctx *c, uint64_t obj, uint64_t link, uint64_t getter, int
         l2 += d * d;
     }
     if (!(l2 < 25.0f)) return 0;
+    for (int i = 0; i < scan->lookups; i++)
+        if (scan->done[i] == obj) return 0;
+    if (scan->lookups >= kNaviLookups) return 0;   /* (the search's cost is bounded) */
+    scan->done[scan->lookups++] = obj;
     const int wings = fp_set_materials(c, comps, kNaviWings, 1, -1, 0, "Navi");
-    if (*logged < 24)
-        (*logged)++, hos_log("first person: Navi search: object %#llx (vtable %#llx) %.2f m from Link, wings %d", (unsigned long long)obj,
+    if (scan->logged < 24)
+        scan->logged++, hos_log("first person: Navi search: object %#llx (vtable %#llx) %.2f m from Link, wings %d", (unsigned long long)obj,
                              (unsigned long long)recomp_load64(c, obj), sqrtf(l2), wings);
     if (wings <= 0) return 0;
     fp_navi_vt = recomp_load64(c, obj), fp_navi_found = obj;
@@ -1429,40 +1549,39 @@ static int fp_navi_try(Ctx *c, uint64_t obj, uint64_t link, uint64_t getter, int
     return 1;
 }
 static void fp_navi_search(Ctx *c, uint64_t link, uint64_t components) {
+    if (!fp_rd(components + 8, 8)) return;
     const uint64_t lcomp = recomp_load64(c, components + 8);
-    if (!fp_heap_ptr(lcomp)) return;
+    if (!fp_heap_ptr(lcomp) || !fp_in_main(recomp_load64(c, lcomp)) || !fp_rd(recomp_load64(c, lcomp) + 248, 8)) return;
     const uint64_t getter = recomp_load64(c, recomp_load64(c, lcomp) + 248);
     static uint64_t first[1280];
-    int n = 0, logged = 0, tried = 0;
+    int n = 0, tried = 0;
+    FpNaviScan scan = {0, 0, {0}};
     const uint64_t roots[2][2] = {{link, 0x2000}, {components, 0x400}};
-    for (int r = 0; r < 2; r++)
+    for (int r = 0; r < 2; r++) {
+        if (!fp_rd(roots[r][0], roots[r][1])) continue;
         for (uint64_t off = 0; off < roots[r][1]; off += 8) {
             const uint64_t p = recomp_load64(c, roots[r][0] + off);
-            if (!fp_heap_ptr(p)) continue;
+            if (!fp_heap_ptr(p) || !fp_rd(p, 0x400)) continue;
+            int seen = 0;
+            for (int k = 0; k < n && !seen; k++) seen = first[k] == p;
+            if (seen) continue;
             tried++;
-            if (fp_navi_try(c, p, link, getter, &logged)) return;
+            if (fp_navi_try(c, p, link, getter, &scan)) return;
             if (n < 1280) first[n++] = p;
         }
-    for (int i = 0; i < n; i++)   /* (one step further: 0x400 bytes of each) */
+    }
+    for (int i = 0; i < n && scan.lookups < kNaviLookups; i++)   /* (one step further: 0x400 bytes of each) */
         for (uint64_t off = 0; off < 0x400; off += 8) {
             const uint64_t p = recomp_load64(c, first[i] + off);
             if (!fp_heap_ptr(p)) continue;
             tried++;
-            if (fp_navi_try(c, p, link, getter, &logged)) return;
+            if (fp_navi_try(c, p, link, getter, &scan)) return;
         }
-    hos_log("first person: Navi search: not found (%d pointers, %d objects one step on, %d with a model near Link)", tried, n, logged);
+    hos_log("first person: Navi search: not found (%d pointers, %d objects one step on, %d with a model near Link)", tried, n, scan.logged);
 }
 static void fp_navi(Ctx *c, uint64_t link, uint64_t components, int want, int64_t now) {
-    static int hidden, logs, searches, test = -1;
+    static int hidden, logs, searches;
     static int64_t at, searched_at;
-    /* HL_FP_NAVI_TEST=1 (a check, not for play): she is hidden and shown in turn, five seconds each, whether first person
-       is on or not, so a third-person screenshot either side shows what is hidden */
-    if (test < 0) test = getenv("HL_FP_NAVI_TEST") && atoi(getenv("HL_FP_NAVI_TEST")) == 1;
-    if (test) {
-        const int turn = (int)((now / 5000000000LL) & 1) == 0;
-        if (turn != want) at = 0;   /* (a change: at once) */
-        want = turn;
-    }
     if (!want) searches = 0;   /* (a new stretch of first person looks again) */
     if (fp_navi_found && (recomp_load64(c, fp_navi_found) != fp_navi_vt || !fp_heap_ptr(recomp_load64(c, fp_navi_found + 624))))
         fp_navi_found = 0, searches = 0, hidden = 0;   /* (gone with a scene load: looked for again) */
@@ -1481,7 +1600,8 @@ static void fp_navi(Ctx *c, uint64_t link, uint64_t components, int want, int64_
     hidden = want, at = now;
 }
 
-/* (fork) Link's head through its bone: its local scale 0 while first person is on, so the head, hair and hat (the hat is
+
+/* Link's head through its bone: its local scale 0 while first person is on, so the head, hair and hat (the hat is
    the tunic's mesh, skinned to the head's bones) go with it, and the eye can sit at his eyes.
    The model's skeleton is nn::g3d's (model +0xf8): its local matrices at [skel+0x18], 0x60 bytes a bone (flags, scale at
    +0x10, the 3x4 matrix at +0x20), the resource's bone dictionary at [[skel]+8] (a count at +4, a bone's name at
@@ -1926,7 +2046,7 @@ void hos_oot_lift_player(Ctx *c, uint64_t actor) {
 }
 
 #if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
-/* first: the first-person view (fork): the eye at Link's eyes, 0.35 m out along the way you look so his head, hair and hat stay
+/* first: the first-person view: the eye at Link's eyes, 0.35 m out along the way you look so his head, hair and hat stay
    behind it, turned by the right stick from his facing; the free camera's flying is not used. The view is an eye, a yaw and a
    pitch, as the free camera's, so another source of the look (a headset) can take their place. */
 static void oot_build_free_view(Ctx *c, uint64_t view, uint64_t out, int first) {
@@ -1968,7 +2088,7 @@ static void oot_build_free_view(Ctx *c, uint64_t view, uint64_t out, int first) 
     if (control) {
         yaw -= 1.6 * dt * (int16_t)(input >> 32) / 32767.0;
         pitch -= 1.2 * dt * (int16_t)(input >> 48) / 32767.0;
-        if (first) {   /* (fork) the native mouse, one to one (host/mouse_native.c); as the right stick it came in above */
+        if (first) {   /* the native mouse, one to one (host/mouse_native.c); as the right stick it came in above */
             int hos_mouse_first_person(double *yaw, double *pitch);
             double my, mp;
             if (hos_mouse_first_person(&my, &mp)) yaw += my, pitch += mp;
@@ -1980,7 +2100,7 @@ static void oot_build_free_view(Ctx *c, uint64_t view, uint64_t out, int first) 
     if (first) {
         /* In the air (a leap off a ledge, a fall) his jump pose leans the head forward and his hair flies up past 0.35 m: while his
            height changes faster than a walk on a slope does, the eye eases out to 0.7 m (80 ms), and back after he lands (400 ms).
-           Read from his height over time, so it needs no game state. (From the OoT recomp's menu branch, 7ff0e9a.) */
+           Read from his height over time, so it needs no game state. */
         static double last_y, air;
         static int air_told;
         if (dt > 0) {
@@ -2033,7 +2153,7 @@ void hos_oot_free_view(Ctx *c, uint64_t view) {
     static SRWLOCK lock = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&lock);
     const int enabled = rx_option(HOS_OPT_CHEAT_CAMERA, 0);
-    const int first = !enabled && rx_option(HL_OPT_FIRST_PERSON, 0);   /* (fork: first person) */
+    const int first = !enabled && rx_option(HL_OPT_FIRST_PERSON, 0);   /* (first person) */
     oot_build_free_view(c, enabled || first ? view : 0, view + 8, first);
     ReleaseSRWLockExclusive(&lock);
 #else
@@ -2042,7 +2162,7 @@ void hos_oot_free_view(Ctx *c, uint64_t view) {
 #endif
 }
 
-/* (fork, nx2/oot_near.py) After the camera update loads its near distance (s0): while first person is on, the gameplay
+/* (nx2/oot_near.py) After the camera update loads its near distance (s0): while first person is on, the gameplay
    camera's near plane at 5 cm at most, so his hands and what they hold are not cut off in front of the eye. Events keep the
    game's; the camera's own field is never written. */
 void hos_oot_near(Ctx *c, uint64_t camera) {
@@ -2221,6 +2341,7 @@ static int game_main(int argc, char **argv) {
     }
     if (!narrow_paths_ok(argc, argv)) return 1;
     load_hookshot_env();
+    v043_defaults();
     order_thread_default();
     nv_cache_env();
 #endif
@@ -2547,6 +2668,7 @@ int main(int argc, char **argv) {
     int hos_display_init(void);
     void hos_display_loop(void);
     load_hookshot_env();
+    v043_defaults();
     order_thread_default();
     nv_cache_env();
 #ifdef __linux__

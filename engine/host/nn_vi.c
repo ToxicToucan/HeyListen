@@ -218,6 +218,33 @@ void hos_vi_native_acquire(int active) {
     if (no_pacing < 0) no_pacing = getenv("HOS_NO_PACING") != NULL;
     if (double_buffered < 0) double_buffered = getenv("HOS_VI_DOUBLE") != NULL;
     if (no_pacing || !next_frame_at) return;
+    {   /* (HL_PRESENT_PACE=4, the present pacer's slot line: gpu/vk/present_pace_rule.h free_wait) the wait is the line's own:
+           the game's frame starts one period after the slot of the frame `back` hand-overs ago, on the clock that shows the
+           frames. -1: the slot line is not pacing, the wait below holds.
+           HL_PRESENT_PACE_AHEAD=<1-3> (1): how many frames the game may run ahead of the display. 1: a frame starts when the
+           one before it is shown and waits its slack (the period less its work, a few ms) before its own slot; 2 (what the
+           window's three textures allow, and what the host's own wait does): a frame slower than the period is taken by the
+           run-ahead and never shown late, but every frame waits a whole period more before it is shown (25 ms of delay
+           measured in the Market at 60, against 4) */
+        int rx_option(int id, int otherwise);
+        static int ahead = -1;
+        if (ahead < 0) {
+            const char *e = getenv("HL_PRESENT_PACE_AHEAD");
+            ahead = e && *e ? atoi(e) : 1;
+            ahead = ahead < 1 ? 1 : ahead > 3 ? 3 : ahead;
+        }
+        const int textures = active < 1 ? 1 : active > 4 ? 4 : active;
+        const int back = textures < ahead + 1 ? textures : ahead + 1;
+        const int wait_ns = rx_option(HL_OPT_PACE_FREE_NS + back - 1, -1);
+        if (wait_ns >= 0) {
+            if (wait_ns > 0) {
+                const int64_t t0 = hos_now_ns();
+                hos_sleep_ns(wait_ns);
+                pace_since_present_us += (hos_now_ns() - t0) / 1000;
+            }
+            return;
+        }
+    }
     int64_t until = next_frame_at;
     if (!double_buffered && active >= 2) {
         const int64_t n = shown_count, frame = n - active + 1;   /* (the frame whose showing frees this texture) */
@@ -405,6 +432,15 @@ static void realtime_step(int64_t now) {
     if (count < (unsigned)window) count++;
     double sum = 0;
     for (unsigned i = 0; i < count; i++) sum += samples[i];
+    {   /* (HL_PRESENT_PACE=4, the present pacer's slot line) the step follows the frames as they are SHOWN: the mean of the last
+           five intervals between the pacer's show times, not between this thread's present calls, which carry each frame's
+           change of work while the pictures go out evenly (the game then moved by uneven steps between even pictures).
+           HL_PRESENT_PACE_STEP=0: the present calls' times as before */
+        static int follow = -1;
+        if (follow < 0) follow = !(getenv("HL_PRESENT_PACE_STEP") && !atoi(getenv("HL_PRESENT_PACE_STEP")));
+        const int shown_ns = follow ? rx_option(HL_OPT_PACE_STEP_NS, 0) : 0;
+        if (shown_ns > 0) sum = shown_ns / 1e9 * count;
+    }
     /* (TICK-014: the carry is kept against the unclamped time; clamped first, a frame shorter than 1 / cap lost its
        difference and one longer kept it: +0.9% speed at the 60 limit) */
     const int cap = fps_limit();
@@ -486,6 +522,8 @@ static void realtime_step(int64_t now) {
     }
     if (!(steps++ % 3000)) hos_log("vi: real-time step on: ratio %.3f, game's frame rate %d", ratio, fps);
 }
+extern volatile int hos_talk_armed;   /* (host/hl_talklog.c: a talk request waits for its box) */
+extern void hos_talk_poll(void);
 /* HOS_PRESENT_TRACE=<csv>: native game present-call returns, not GPU completion or display times.
    Uses the existing frame ID/clock; a forced stop can lose the last second of buffered present records. */
 static void present_trace(int64_t frame, int64_t now) {
@@ -507,11 +545,25 @@ static void present_trace(int64_t frame, int64_t now) {
         }
     }
     if (!file) return;
-    fprintf(file, "%lld,%lld,%lld\n", (long long)frame, (long long)now, (long long)(frame > 1 ? now - last : 0));
+    /* (STUT3) the record goes into the stream's 64 KB buffer; a full buffer or the once-a-second flush writes to the disk, and that
+       write is made without the virtual core: on the PC 3050, with its commit at the limit, the presenting thread sat 2-12 s in it
+       (WriteFile) holding core 4, and the game's threads waited for the core. Test runs only (HOS_PRESENT_TRACE) */
+    char rec[64];
+    const int n = snprintf(rec, sizeof rec, "%lld,%lld,%lld\n", (long long)frame, (long long)now, (long long)(frame > 1 ? now - last : 0));
+    static size_t buffered;
     last = now;
-    if (now - flushed >= 1000000000LL) {
-        fflush(file);
-        flushed = now;
+    const int flush = now - flushed >= 1000000000LL;
+    if (flush || buffered + (size_t)n >= sizeof buffer) {
+        const int away = hos_vcore_away();
+        fputs(rec, file);
+        if (flush) fflush(file);
+        if (away) hos_vcore_back();
+        buffered = flush ? 0 : buffered + (size_t)n;
+        if (flush) flushed = now;
+        if (buffered >= sizeof buffer) buffered = 0;
+    } else {
+        fputs(rec, file);
+        buffered += (size_t)n;
     }
 }
 /* (hookshot, TICK-014) HOS_SPEED_LOG=1: the game's clock against the wall clock, once a second. The frame-time block
@@ -568,6 +620,7 @@ void hos_vi_native_presented(void) {
     }
     const int64_t n = InterlockedIncrement64(&presents);
     present_trace(n, now);
+    if (hos_talk_armed) hos_talk_poll();   /* (host/hl_talklog.c: a talk request still without its box after 10 s says so) */
     {   /* HOS_MKW_INTERVAL=<0|1|2>: the interval MKW's pacer is held at, through its own override (+0x210, any
            non-zero value is used as the interval): 1 (the default): a steady 60 fps; 2: 30; 0: the game's choice,
            which with frames between 16.7 and 33 ms swings between the two (25-27 fps, stutters). Its timing counts
