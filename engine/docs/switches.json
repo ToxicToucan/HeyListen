@@ -2,7 +2,7 @@
  "schema": 1,
  "generated_by": "engine/scripts/list_switches.py",
  "scope": "C, C++ and headers under engine/ (engine/tests and vendored trees other than a64-kit excluded) and the Python the builder, the lifter and the scripts run: getenv, std::getenv, _wgetenv, the code's own env helpers and table-driven reads, and os.environ.",
- "count": 1561,
+ "count": 1562,
  "switches": [
   {
    "name": "A64_",
@@ -8352,6 +8352,27 @@
    "use": null
   },
   {
+   "name": "HOS_OOT_FOLIAGE_FADE",
+   "area": "host",
+   "group": "System and services",
+   "audience": "developer",
+   "files": [
+    {
+     "path": "host/oot_foliage.c",
+     "line": 11
+    }
+   ],
+   "default": "on (unless set to 0, false, off or no)",
+   "values": "on or off (0, false, off, no and empty are off); the description names `0`",
+   "explanation": "Foliage impostors fade between their atlas views again above 30 fps. Ported from OoT2026-PC-Recomp 505071b10 and Longshot 3c95873fc (#2736, jackkenney), both GPL-3.0: the game's performance path forces every change of impostor view to finish in one update (bit 16 of the foliage quality flags), so whole clusters of leaves changed outline in one frame as branches swayed (the Graveyard, Kokiri Forest, Hyrule Field, against the sky). nx2/oot_patches.py (patch_foliage) puts the scene's own bit back right after f_80587c80 sets it, before the game picks one, so a scene that asks to skip the fade still does. HOS_OOT_FOLIAGE_FADE=0: as before.",
+   "comment": "Foliage impostors fade between their atlas views again above 30 fps. Ported from OoT2026-PC-Recomp 505071b10 and Longshot 3c95873fc (#2736, jackkenney), both GPL-3.0: the game's performance path forces every change of impostor view to finish in one update (bit 16 of the foliage quality flags), so whole clusters of leaves changed outline in one frame as branches swayed (the Graveyard, Kokiri Forest, Hyrule Field, against the sky). nx2/oot_patches.py (patch_foliage) puts the scene's own bit back right after f_80587c80 sets it, before the game picks one, so a scene that asks to skip the fade still does. HOS_OOT_FOLIAGE_FADE=0: as before.",
+   "documented_in": null,
+   "source": "comment at host/oot_foliage.c",
+   "documented": true,
+   "set_via": "In `hookshot_env.txt`, or in the environment.",
+   "use": null
+  },
+  {
    "name": "HOS_OOT_PROTECT_HEARTS",
    "area": "host",
    "group": "System and services",
@@ -10868,12 +10889,12 @@
    "files": [
     {
      "path": "nx2/oot_patches.py",
-     "line": 476
+     "line": 508
     }
    ],
    "default": "unset",
    "values": "text",
-   "explanation": "undocumented: nx2/oot_patches.py:476 reads it as a text value: `job_order = os.environ.get(\"OOT_JOB_ORDER\") == \"1\" # (TICK-047, lift time; off: no job order statements)`. No comment in the source says what it changes.",
+   "explanation": "undocumented: nx2/oot_patches.py:508 reads it as a text value: `job_order = os.environ.get(\"OOT_JOB_ORDER\") == \"1\" # (TICK-047, lift time; off: no job order statements)`. No comment in the source says what it changes.",
    "comment": null,
    "documented_in": null,
    "source": "undocumented",

@@ -456,6 +456,38 @@ def patch_box_light(source):
     return source, 1
 
 
+# Foliage impostors fade again above 30 fps (host/oot_foliage.c; OoT2026-PC-Recomp 505071b10 and Longshot 3c95873fc, GPL-3.0):
+# in f_80587c80 the performance path sets bit 16 of the foliage flags (w9 |= 0x10000, skip the impostors' fade) and then picks
+# the scene's (w8) or those; right after the set, the scene's own bit is put back. Either form the lift writes (locals or c->x).
+FOLIAGE_HEAD = "void f_80587c80(Ctx *__restrict A64_NOESC c) {\n"
+FOLIAGE_AT = r"(?P<site>\{ uint64_t _r = (?P<x9>c->x\[9\]|x9_) \| 0x10000ULL; _r &= 0xFFFFFFFFULL; (?P=x9) = _r; \})"
+FOLIAGE_DECL = "extern int hos_oot_foliage_fade(void);\n"
+
+
+def patch_foliage(source):
+    """f_80587c80 keeps the scene's bit 16 (skip the impostors' fade) after the performance path sets it: (source, found)"""
+    start = source.find(FOLIAGE_HEAD)
+    if start < 0:
+        return source, 0
+    end = source.find("\nvoid f_", start + len(FOLIAGE_HEAD))
+    end = end if end >= 0 else len(source)
+    body = source[start:end]
+    if "hos_oot_foliage_fade(" in body:
+        return source, 1
+    matches = list(re.finditer(FOLIAGE_AT, body))
+    if len(matches) != 1:
+        return source, 0
+    x9 = matches[0].group("x9")
+    x8 = "x8_" if x9 == "x9_" else "c->x[8]"
+    call = ("\n    if (hos_oot_foliage_fade()) %s = (%s & ~0x10000ULL) | (%s & 0x10000ULL);   "
+            "/* (nx2/oot_patches.py: the foliage impostors' fade) */" % (x9, x9, x8))
+    at = matches[0].end("site")
+    source = source[:start] + body[:at] + call + body[at:] + source[end:]
+    if FOLIAGE_DECL not in source:
+        source = source.replace('#include "a64.h"\n', '#include "a64.h"\n' + FOLIAGE_DECL, 1)
+    return source, 1
+
+
 def searched(gen):
     """The files a patch looked in, for a message: how many, which first and last, and how many of them are parts"""
     names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(gen, "code_*.c")))
@@ -488,6 +520,7 @@ def apply(gen, *, protect_hearts=False, required=False):
         done["sprint link"] = 0
         done["sprint stance"] = 0
         done["box light reset"] = 0
+        done["foliage fade"] = 0
     for path in sorted(glob.glob(os.path.join(gen, "code_*.c"))):
         with open(path, encoding="utf-8", newline="") as f:
             s = f.read()
@@ -565,6 +598,11 @@ def apply(gen, *, protect_hearts=False, required=False):
             if box != out:
                 print("oot_patches: a reused box light starts neutral in", os.path.basename(path))
             out = box
+            leaves, n = patch_foliage(out)
+            done["foliage fade"] += n
+            if leaves != out:
+                print("oot_patches: the foliage impostors' fade above 30 fps in", os.path.basename(path))
+            out = leaves
         if out != s:
             whole_write.write_whole(path, out, newline="")
     for what, n in done.items():

@@ -10,7 +10,7 @@ python -I engine/scripts/list_switches.py
 
 and commit both files. A test (`engine/tests/test_switches_documented.py`) fails when a switch read in the source is missing here or the data file is out of date.
 
-1561 switches: 56 players may be told to use, 393 diagnostic, 1112 developer-only; 1336 have a real explanation and 225 are marked `undocumented`.
+1562 switches: 56 players may be told to use, 393 diagnostic, 1113 developer-only; 1337 have a real explanation and 225 are marked `undocumented`.
 
 ## How to set a switch
 
@@ -70,7 +70,7 @@ The entries below say what each one does, its values and default, and when it is
 | [Audio](#audio) | 15 | 5 | 10 | 0 |
 | [Input and controllers](#input-and-controllers) | 13 | 1 | 12 | 0 |
 | [Native engine (`HL_*`)](#native-engine-hl_) | 112 | 1 | 38 | 73 |
-| [Host and OS (`HOS_*` and the system's variables)](#host-and-os-hos_-and-the-systems-variables) | 147 | 10 | 0 | 137 |
+| [Host and OS (`HOS_*` and the system's variables)](#host-and-os-hos_-and-the-systems-variables) | 148 | 10 | 0 | 138 |
 | [Telemetry and crash reports](#telemetry-and-crash-reports) | 12 | 0 | 12 | 0 |
 | [Diagnostics and logging](#diagnostics-and-logging) | 307 | 0 | 307 | 0 |
 | [Build and lift time (`A64_*`, `RX_*` and `HOOKSHOT_*` the builder reads)](#build-and-lift-time-a64_-rx_-and-hookshot_-the-builder-reads) | 100 | 0 | 0 | 100 |
@@ -10093,7 +10093,7 @@ HOS_OPT_PERF_PACE, gpu/vk/perf_parts.h (what this thread waited on since its las
 
 ## Host and OS (`HOS_*` and the system's variables)
 
-147 switches of the Horizon OS layer, the window and the system.
+148 switches of the Horizon OS layer, the window and the system.
 
 ### Frame rate and timing
 
@@ -11264,6 +11264,16 @@ The first adult night's time lock: f_8347c020 holds the clock (at 20:00 on the r
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
 **Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/hos_main.c:1207`.
+
+#### `HOS_OOT_FOLIAGE_FADE` - developer
+
+Foliage impostors fade between their atlas views again above 30 fps. Ported from OoT2026-PC-Recomp 505071b10 and Longshot 3c95873fc (#2736, jackkenney), both GPL-3.0: the game's performance path forces every change of impostor view to finish in one update (bit 16 of the foliage quality flags), so whole clusters of leaves changed outline in one frame as branches swayed (the Graveyard, Kokiri Forest, Hyrule Field, against the sky). nx2/oot_patches.py (patch_foliage) puts the scene's own bit back right after f_80587c80 sets it, before the game picks one, so a scene that asks to skip the fade still does. HOS_OOT_FOLIAGE_FADE=0: as before.
+
+**Values:** on or off (0, false, off, no and empty are off); the description names `0`. **Default:** on (unless set to 0, false, off or no).
+
+**When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
+
+**Set it:** In `hookshot_env.txt`, or in the environment. **Read at:** `host/oot_foliage.c:11`.
 
 #### `HOS_OOT_PROTECT_HEARTS` - developer
 
@@ -15547,13 +15557,13 @@ The work folder and the dump's folders, over `work/dump.txt`.
 
 #### `OOT_JOB_ORDER` - developer
 
-undocumented: nx2/oot_patches.py:476 reads it as a text value: `job_order = os.environ.get("OOT_JOB_ORDER") == "1" # (TICK-047, lift time; off: no job order statements)`. No comment in the source says what it changes.
+undocumented: nx2/oot_patches.py:508 reads it as a text value: `job_order = os.environ.get("OOT_JOB_ORDER") == "1" # (TICK-047, lift time; off: no job order statements)`. No comment in the source says what it changes.
 
 **Values:** text. **Default:** unset.
 
 **When a player would use it:** Not for players: an internal experiment or A/B switch, changed only by a developer.
 
-**Set it:** In the build's environment (the builder or the command line), before the build runs. **Read at:** `nx2/oot_patches.py:476`.
+**Set it:** In the build's environment (the builder or the command line), before the build runs. **Read at:** `nx2/oot_patches.py:508`.
 
 #### `OOT_ROMFS` - developer
 
