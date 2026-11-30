@@ -60,7 +60,6 @@
 #include <unistd.h>
 #endif
 #include "shaders/wb_diff_comp_spv.h"
-#include "shaders/wb_diff_span_comp_spv.h"   /* (fork, A/B only: RX_VK_WB_SPAN=1) */
 #include "shaders/wb_guess_comp_spv.h"   // (FOLIAGE2: the guessed heads' checked write-back on the GPU)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 #include "linux_pressure.h"   // (Longshot f1b17d59: the idle imports under Linux memory pressure)
@@ -9269,8 +9268,8 @@ bool wbd_pipe_ready() {
     VkShaderModule m = VK_NULL_HANDLE;
     if (vkCreatePipelineLayout(dev.device, &li, nullptr, &wbd_pipe.layout) == VK_SUCCESS) {
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize = span ? sizeof WB_DIFF_SPAN_COMP_SPV : sizeof WB_DIFF_COMP_SPV;
-        mi.pCode = span ? WB_DIFF_SPAN_COMP_SPV : WB_DIFF_COMP_SPV;
+        mi.codeSize = sizeof WB_DIFF_COMP_SPV;
+        mi.pCode = WB_DIFF_COMP_SPV;
         IntelDriverGate gate;
         if (extern_guarded_shader_module(&mi, &m) == VK_SUCCESS) {
             VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
