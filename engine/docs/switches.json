@@ -4509,7 +4509,7 @@
     },
     {
      "path": "host/hl_trace.c",
-     "line": 497
+     "line": 501
     }
    ],
    "default": "0 (unset)",
@@ -33302,7 +33302,7 @@
    "files": [
     {
      "path": "host/hl_trace.c",
-     "line": 495
+     "line": 499
     }
    ],
    "default": "unset",
