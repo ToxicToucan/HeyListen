@@ -380,8 +380,31 @@ uint64_t pool_key_of(const VkImageCreateInfo& ci) {
     k = mix(k, (uint64_t)ci.usage << 8 | (uint64_t)ci.tiling);
     return k | 1;   // (0: not pooled)
 }
+// (HeyListen, ported from Longshot 0cbccaa38, #2843) RX_VK_TARGET_POOL_HOLD=<presents>: a shape the game asks for again and
+// again in that window keeps its images in the pool, however long they wait unused (target_pool.h Demand); unset or 1: 128
+// presents; 0: as before. The pool's bound and VRAM pressure still trim them
+uint64_t pool_hold_window() {
+    static const uint64_t v = [] {
+        const uint64_t w = target_pool::hold_window(getenv("RX_VK_TARGET_POOL_HOLD"));
+        if (w) logf("vk: render target pool: a shape asked for in %llu of the last %llu presents keeps its images (RX_VK_TARGET_POOL_HOLD)",
+                    (unsigned long long)target_pool::Demand::kPresents, (unsigned long long)w);
+        return w;
+    }();
+    return v;
+}
+bool pool_hold_on() { return pool_hold_window() != 0; }
+// (under pool_mu) how often each shape was asked for (RX_VK_TARGET_POOL_HOLD)
+std::unordered_map<uint64_t, target_pool::Demand> pool_demand;
+/// (under pool_mu) Whether the pooled images of `key` are all within its stock: kept for it (RX_VK_TARGET_POOL_HOLD)
+bool pool_held(uint64_t key) {
+    if (!pool_hold_on()) return false;
+    const auto d = pool_demand.find(key);
+    const auto bucket = target_pool.find(key);
+    return d != pool_demand.end() && bucket != target_pool.end() && bucket->second.size() <= d->second.stock(frame_no, pool_hold_window());
+}
 bool pool_take(uint64_t key, VkImage& image, VmaAllocation& allocation, std::unordered_map<uint64_t, VkImageView>& views) {
     std::lock_guard lk(pool_mu);
+    if (pool_hold_on()) pool_demand[key].asked(frame_no, pool_hold_window());
     auto it = target_pool.find(key);
     if (it == target_pool.end() || it->second.empty()) return false;
     Pooled& p = it->second.back();
@@ -422,12 +445,18 @@ size_t pool_trim() {
                 ++i;
                 continue;
             }
+            if (pool_bytes <= cap && pool_held(it->first)) {   // (idle, but kept for its own shape: RX_VK_TARGET_POOL_HOLD)
+                ++i;
+                continue;
+            }
             pool_destroy(v[i]);
             pool_bytes -= std::min(pool_bytes, v[i].bytes), pool_n--, n++;
             v.erase(v.begin() + (ptrdiff_t)i);
         }
         it = v.empty() ? target_pool.erase(it) : std::next(it);
     }
+    if (pool_hold_on() && frame_no % pool_hold_window() == 0)   // (shapes not asked for in the window forgotten)
+        std::erase_if(pool_demand, [](const auto& entry) { return entry.second.stale(frame_no, pool_hold_window()); });
     return n;
 }
 

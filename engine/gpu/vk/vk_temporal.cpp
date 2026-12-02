@@ -784,6 +784,23 @@ void drop_all() {
 
 void temporal_later(std::function<void()> f) { later(std::move(f)); }
 
+// (HeyListen, ported from Longshot 856e3e342, #2930) RX_VK_DLSS_CUT, on unless 0
+bool temporal_camera_cut(const float reproject[16], const float projection[16]) {
+    static const bool on = env_switch("RX_VK_DLSS_CUT") != 0;
+    int seen = 0;
+    if (!on || !dlss_math::camera_cut(reproject, projection, &seen)) return false;
+    // (the chain and FSR 3.1's own inputs ask in the same frame: one line for both)
+    static std::atomic<uint64_t> told{0}, cuts{0};
+    const uint64_t now = texture_frame_no();
+    if (told.exchange(now, std::memory_order_relaxed) != now) {
+        const uint64_t n = cuts.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 20 || n % 100 == 0)
+            logf("vk: upscaler: a camera cut at frame %llu (%llu so far): %d of 75 points of the picture were in the frame "
+                 "before's: every history starts again, with no motion", (unsigned long long)now, (unsigned long long)n, seen);
+    }
+    return true;
+}
+
 bool temporal_scene_format(VkFormat format) {
     if (format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) return true;
     static const bool enabled = ur::psychov35_compatibility(env_switch("RX_VK_PSYCHOV35_DLSS"));
@@ -1404,7 +1421,7 @@ bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uin
     }
     const uint64_t now = texture_frame_no();
     const uint64_t last = s.last_frame;
-    const bool reset = !last || now - last > 2;
+    bool reset = !last || now - last > 2;
     struct {
         float reproject[16];
         float jitter[2];
@@ -1418,7 +1435,12 @@ bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uin
     float previous[16];
     std::memcpy(previous, s.last_vp, sizeof previous);
     dlss_math::unjitter(previous, s.last_jitter);
-    const bool motion = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
+    // (HeyListen, from Longshot 856e3e342, #2930: across a camera cut, temporal_camera_cut, the frame before's picture is
+    // another shot: no motion and a reset, so DLSS / DLAA / FSR 3.1 and NGX's frame generation start their history again)
+    const bool reprojected = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
+    const bool cut = reprojected && temporal_camera_cut(pc.reproject, projection);
+    const bool motion = reprojected && !cut;
+    if (cut) reset = true;
     pc.jitter[0] = cam.jitter[0], pc.jitter[1] = cam.jitter[1];
     pc.size[0] = (int32_t)rw, pc.size[1] = (int32_t)rh;
     pc.flags = (motion ? 1 : 0) | (show_motion ? 2 : 0) | (fsr_flip ? 8 : 0);

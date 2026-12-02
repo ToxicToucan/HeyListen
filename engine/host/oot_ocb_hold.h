@@ -92,4 +92,20 @@ static inline int oot_ocb_held(OotOcbLoad ld, void *ctx, uint64_t mgr) {
     }
     return -1;
 }
+
+/* (HeyListen, ported from Longshot 0bf5fbef0 by Veix, #2900) HOS_OCB_PRELOAD: 1 or "on" the game's preload of a neighbouring
+   map (with the hold above); not set, empty or anything else: no neighbour preloaded during play. The preload costs more
+   during play than it saves at an entry: every map the game reads, unpacks and writes during play is copied for the
+   renderer, and its threads take the game's cores, while an entry loads behind a fade */
+static inline int oot_ocb_preload_on(const char *value) {
+    return value && ((value[0] == '1' && !value[1]) || (value[0] == 'o' && value[1] == 'n' && !value[2]));
+}
+
+/* The update's unit with no neighbour preloaded: none (-1), so the update asks for no map and lets go of the ones asked for
+   before. A direct request in (+0x28): the game's own choice. (Upstream also checks the manager's layout here; in this fork
+   the hook is only placed when f_832b9880's text hashes as recorded, which stands for that check.) */
+static inline int oot_ocb_none(OotOcbLoad ld, void *ctx, uint64_t mgr, int chosen) {
+    if (ld(ctx, mgr + OCB_DIRECT, 1) & 1) return chosen;
+    return -1;
+}
 #endif

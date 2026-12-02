@@ -18,6 +18,7 @@ HL_OCB_HOOK(832b9880, "2d720feb43b1f764");   /* the preload manager's update: it
 static OotOcbHold hold = OOT_OCB_HOLD_INIT;
 static SRWLOCK hold_lock = SRWLOCK_INIT;   /* (one manager, updated once a frame; this does not rely on it) */
 static int64_t hold_ns = -1;               /* (read once, under hold_lock) */
+static int no_preload;                     /* (under hold_lock: HOS_OCB_PRELOAD, no neighbour preloaded) */
 static long long calls, held_back, taken;  /* (under hold_lock: the log's counts) */
 
 static uint64_t guest_load(void *ctx, uint64_t addr, int size) {
@@ -36,9 +37,16 @@ uint64_t hos_oot_ocb_pick(Ctx *c, uint64_t mgr, uint64_t chosen) {
         if (hold_ns > 0)
             hos_log("ocb: a new neighbour to preload is taken once it stays the choice %lld ms (HOS_OCB_HOLD_MS; 0: the "
                     "game's own at every frame)", (long long)(hold_ns / 1000000));
+        /* (Longshot 0bf5fbef0, #2900) HOS_OCB_PRELOAD unset or 0: no neighbouring map preloaded during play, an area loads
+           when it is entered; 1: the game's preload with the hold, as before */
+        no_preload = !oot_ocb_preload_on(getenv("HOS_OCB_PRELOAD"));
+        if (no_preload)
+            hos_log("ocb: no neighbouring map preloaded during play: an area loads when it is entered (HOS_OCB_PRELOAD=1: "
+                    "the game's preload)");
     }
     int out = want;
-    if (hold_ns > 0) {
+    if (no_preload) out = oot_ocb_none(guest_load, c, mgr, want);
+    else if (hold_ns > 0) {
         const int held = oot_ocb_held(guest_load, c, mgr), before = hold.cand;
         out = oot_ocb_pick(&hold, want, held, hold_ns, hos_now_ns());
         calls++;

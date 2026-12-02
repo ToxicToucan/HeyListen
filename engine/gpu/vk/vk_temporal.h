@@ -176,5 +176,10 @@ struct TemporalEngine {
 };
 /// Runs f a few frames on, to free what work in flight may still use. Called by the engines with the chain's lock held
 void temporal_later(std::function<void()> f);
+/// (HeyListen, from Longshot 856e3e342) A camera cut between the frame before and this one (dlss_math::camera_cut on this
+/// frame's reprojection and projection): the chain (draw_engine) and FSR 3.1's frame interpolation inputs (vk_fsr3_inputs.cpp
+/// prepare) then make no motion and start their history again. RX_VK_DLSS_CUT=0: never. Logged once a frame, the first 20
+/// and then every 100th
+bool temporal_camera_cut(const float reproject[16], const float projection[16]);
 
 } // namespace mkwvk

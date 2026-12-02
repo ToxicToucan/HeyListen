@@ -26,6 +26,7 @@
 #include "vk_fsr3.h"
 #include "vk_fsr3fi.h"
 #include "vk_menu.h"
+#include "vk_temporal.h"   // (temporal_camera_cut)
 #include "vk_texture.h"
 
 #include "shaders/fsr3_prep_comp_spv.h"
@@ -305,7 +306,11 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out) 
     float previous[16];
     std::memcpy(previous, s.last_vp, sizeof previous);
     dlss_math::unjitter(previous, s.last_jitter);
-    const bool motion = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
+    // (HeyListen, from Longshot 856e3e342: nor across a camera cut, the chain's test, so frame interpolation starts again)
+    const bool reprojected = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
+    const bool cut = reprojected && temporal_camera_cut(pc.reproject, projection);
+    const bool motion = reprojected && !cut;
+    if (cut) reset = true;
     pc.jitter[0] = cam.jitter[0], pc.jitter[1] = cam.jitter[1];
     pc.size[0] = (int32_t)rw, pc.size[1] = (int32_t)rh;
     pc.flags = (motion ? 1 : 0) | (camera.flip_depth ? 2 : 0);
